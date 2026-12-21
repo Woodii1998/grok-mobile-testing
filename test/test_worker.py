@@ -111,3 +111,62 @@ class WorkerTests(unittest.TestCase):
                 check.local_objects(src)
                 self.assertEqual(copy.read_bytes(), b"example")
                 emit.assert_called_with("lfs_verified")
+
+    def test_gradle_keeps_failure_and_reports_only_case_digest(self):
+        with TemporaryDirectory() as d:
+            check = worker.Check(
+                dict(
+                    profile=dict(kind="native", android=dict(dir="client")),
+                    os="android",
+                    suite="tests",
+                    deadline=0,
+                )
+            )
+            check.root = Path(d)
+            reports = (
+                check.root / "client/app/build/outputs/androidTest-results/connected"
+            )
+            reports.mkdir(parents=True)
+            report = reports / "TEST-device.xml"
+            report.write_text(
+                '<testsuite tests="2" failures="1"><testcase name="TestPrivate"><failure>not for output</failure></testcase></testsuite>'
+            )
+            with (
+                patch.object(check, "emit") as emit,
+                patch.object(check, "run", side_effect=worker.Blocked("timeout")),
+            ):
+                with self.assertRaisesRegex(worker.Blocked, "timeout"):
+                    check.gradle_tests("android_tests", "example")
+                emit.assert_any_call("junit", tests=2, failures=1, errors=0, skipped=0)
+                emit.assert_any_call(
+                    "failed_case",
+                    "failed",
+                    1,
+                    digest=worker.hashlib.sha256(b"testprivate").hexdigest(),
+                )
+                self.assertNotIn("not for output", str(emit.call_args_list))
+
+    def test_missing_empty_or_untrusted_reports_cannot_pass(self):
+        with TemporaryDirectory() as d:
+            check = worker.Check(
+                dict(
+                    profile=dict(kind="native", android=dict(dir="client")),
+                    os="android",
+                    suite="tests",
+                    deadline=0,
+                )
+            )
+            check.root = Path(d)
+            reports = check.root / "client/app/build/test-results"
+            reports.mkdir(parents=True)
+            with patch.object(check, "emit"), patch.object(check, "run"):
+                for xml in (
+                    None,
+                    '<testsuite tests="2" skipped="2"/>',
+                    '<!DOCTYPE report><testsuite tests="3"/>',
+                    '<testsuite tests="3"><testcase name="bad"><error/></testcase></testsuite>',
+                ):
+                    if xml:
+                        (reports / "TEST-app.xml").write_text(xml)
+                    with self.assertRaises(worker.Blocked):
+                        check.gradle_tests("jvm", "example")

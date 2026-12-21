@@ -255,13 +255,26 @@ def input_adapter(folder):
     u.write_text("// Modified for explicit, user-initiated paste.\n" + text)
 
 
-def junit(paths):
+def junit(paths, failed=None):
     totals = dict(tests=0, errors=0, failures=0, skipped=0)
     for p in paths:
         require(not p.is_symlink() and p.stat().st_size < 16000000)
-        root = ET.parse(p).getroot()
+        data = p.read_bytes()
+        require(b"<!DOCTYPE" not in data.upper() and b"\0" not in data)
+        root = ET.fromstring(data)
+        require(root.tag in ("testsuite", "testsuites"))
         for k in totals:
-            totals[k] += int(root.get(k, "0"))
+            n = int(root.get(k, "0"))
+            require(0 <= n < 10000000)
+            totals[k] += n
+        for case in root.iter("testcase"):
+            if failed is None or len(failed) >= 20:
+                break
+            name = case.get("name", "")
+            if name and (
+                case.find("failure") is not None or case.find("error") is not None
+            ):
+                failed.add(hashlib.sha256(name.lower().encode()).hexdigest())
     return totals
 
 
@@ -951,6 +964,38 @@ class Check:
         self.emit("device", device=self.device, abi=abi)
         return abi
 
+    def gradle_tests(self, step, *args, cwd=None):
+        result = None
+        try:
+            self.run(step, *args, cwd=cwd)
+        finally:
+            failed = set()
+            try:
+                paths = {
+                    p
+                    for prefix in ("modules", "config", self.profile["android"]["dir"])
+                    for p in (self.root / prefix).rglob("TEST-*.xml")
+                    if "build" in p.parts
+                    and "node_modules" not in p.parts
+                    and ("test-results" in p.parts or "androidTest-results" in p.parts)
+                }
+                require(paths and len(paths) <= 4096)
+                require(all(self.root.resolve() in p.resolve().parents for p in paths))
+                result = junit(paths, failed)
+            except (Blocked, ET.ParseError, OSError, ValueError):
+                self.emit("summary_unavailable")
+            if result is not None:
+                self.emit("junit", **result)
+                for name in sorted(failed):
+                    self.emit("failed_case", "failed", 1, digest=name)
+        require(
+            result
+            and result["tests"] > result["skipped"]
+            and not result["failures"]
+            and not result["errors"]
+            and not failed
+        )
+
     def android(self):
         a = self.profile["android"]
         abi = self.android_setup()
@@ -969,8 +1014,9 @@ class Check:
         if a["channelScript"]:
             runner = ["node", str(inside(self.root, a["channelScript"])), "google-play"]
             self.run("build", *runner, "build", *flags, timeout=1500)
-            if a["tasks"] and self.suite in ("tests", "full"):
-                self.run("jvm", *runner, "versions", *a["tasks"], *flags)
+            if self.suite in ("tests", "full"):
+                require(a["tasks"])
+                self.gradle_tests("jvm", *runner, "versions", *a["tasks"], *flags)
         else:
             self.run(
                 "build",
@@ -981,24 +1027,12 @@ class Check:
                 timeout=1500,
             )
             if self.suite in ("tests", "full"):
-                self.run(
+                self.gradle_tests(
                     "android_tests",
                     *gradle,
                     *(a["tasks"] or [":app:connectedDebugAndroidTest"]),
                     cwd=folder,
                 )
-        if self.suite in ("tests", "full"):
-            reports = [
-                p
-                for prefix in ("modules", "config", a["dir"])
-                for p in (self.root / prefix).rglob("TEST-*.xml")
-                if "build" in p.parts
-                and "node_modules" not in p.parts
-                and ("test-results" in p.parts or "androidTest-results" in p.parts)
-            ]
-            result = junit(set(reports))
-            self.emit("junit", **result)
-            require(result["tests"] and not result["failures"] and not result["errors"])
         apk = inside(folder, a["apk"])
         require(
             "debug" in str(apk.relative_to(folder)).lower() and apk.is_file(),
