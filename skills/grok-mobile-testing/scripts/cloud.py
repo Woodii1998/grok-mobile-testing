@@ -375,6 +375,20 @@ class Check:
                 message = log.read().lower()
                 hints = {
                     "git_lfs": b"git-lfs",
+                    "data_digest": b"resource object changed",
+                    "assertion": b"assertionerror",
+                    "python_syntax": b"syntaxerror",
+                    "attribute": b"attributeerror",
+                    "changed_input": b"imported source changed",
+                    "test_failure": b"tests failed",
+                    "exit_oom": b"heap limit",
+                    "image_missing": b"system image",
+                    "bad_sdk": b"failed to find target",
+                    "android_version": b"requires android gradle plugin",
+                    "package_missing": b"failed to install the following",
+                    "avd_input": b"custom hardware profile",
+                    "timeout": b"timed out",
+                    "missing_lib": b"error while loading shared libraries",
                     "pod_conflict": b"compatible versions for pod",
                     "network": b"could not resolve",
                     "repository_access": b"authentication failed",
@@ -452,7 +466,7 @@ class Check:
             str(self.root),
             cwd=HERE,
         )
-        self.emit("lfs_pointers_only")
+        self.emit("lfs_checkout_skipped")
         self.run(
             "detach",
             "git",
@@ -463,8 +477,49 @@ class Check:
             wanted,
         )
         self.run("remove_origin", "git", "remote", "remove", "origin")
+        if self.suite in ("checks", "regression") and not self.expo:
+            self.local_objects(found)
         self.verify()
         self.emit("source", sha=wanted)
+
+    def local_objects(self, source):
+        # Only reuse tracked content already materialized by the provider.
+        files = self.get("git", "ls-files", "-z").split("\0")
+        missing = False
+        found = False
+        for relative in files:
+            if not relative:
+                continue
+            pointer = self.root / relative
+            if (
+                pointer.is_symlink()
+                or not pointer.is_file()
+                or not (100 <= pointer.stat().st_size <= 190)
+            ):
+                continue
+            match = re.fullmatch(
+                rb"version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize ([0-9]+)\n?",
+                pointer.read_bytes(),
+            )
+            if not match:
+                continue
+            found = True
+            expected = match[1].decode()
+            original = inside(source, relative)
+            if (
+                not original.is_file()
+                or original.stat().st_size != int(match[2])
+                or digest(original) != expected
+            ):
+                missing = True
+                continue
+            shutil.copyfile(original, pointer)
+            require(digest(pointer) == expected, "identity_mismatch")
+            self.emit("lfs_reused")
+        if missing:
+            self.emit("lfs_unavailable")
+        elif found:
+            self.emit("lfs_verified")
 
     def verify(self):
         require(
@@ -537,14 +592,55 @@ class Check:
             if self.suite in ("sqlite", "full"):
                 self.run("sqlite", "bun", "run", "test:sqlite")
             if self.suite in ("jest", "full"):
-                self.run(
-                    "jest",
-                    "node",
-                    "node_modules/jest/bin/jest.js",
-                    "--runInBand",
-                    "--ci",
-                    timeout=1800,
-                )
+                report = HERE / "jest-results.json"
+                try:
+                    self.run(
+                        "jest",
+                        "bunx",
+                        "jest",
+                        "--runInBand",
+                        "--json",
+                        "--outputFile",
+                        str(report),
+                        timeout=1800,
+                    )
+                finally:
+                    if (
+                        report.is_file()
+                        and not report.is_symlink()
+                        and report.stat().st_size < 80000000
+                    ):
+                        results = json.loads(report.read_text())
+                        self.emit(
+                            "jest_report",
+                            tests=results["numTotalTests"],
+                            failures=results["numFailedTests"],
+                            skipped=results["numPendingTests"],
+                        )
+                        failed = [
+                            r for r in results["testResults"] if r["status"] == "failed"
+                        ]
+                        for item in failed[:15]:
+                            name = Path(item["name"]).resolve()
+                            if self.root in name.parents:
+                                self.emit(
+                                    "failed_suite",
+                                    "failed",
+                                    1,
+                                    digest=hashlib.sha256(
+                                        str(name.relative_to(self.root)).encode()
+                                    ).hexdigest(),
+                                )
+                            for mod in re.findall(
+                                r"Cannot find module ['\"]([^'\"]+)['\"]",
+                                item.get("message") or "",
+                            )[:2]:
+                                self.emit(
+                                    "missing_dependency",
+                                    "failed",
+                                    1,
+                                    digest=hashlib.sha256(mod.encode()).hexdigest(),
+                                )
             if self.suite in ("smoke", "tests", "full"):
                 test = self.root / "__tests__/config/platform-resolution.test.ts"
                 if test.is_file():
@@ -640,11 +736,50 @@ class Check:
             self.emit(
                 "sdk_packages", "failed" if rc else "ok", rc, time.monotonic() - started
             )
-            require(delivered, "license_required")
+            if not delivered:
+                self.emit("sdk_no_prompt")
+                approved_inputs(answer, self.job)
+                require(
+                    b"not accepted" not in received.lower()
+                    and b"accept the license" not in received.lower(),
+                    "license_required",
+                )
             require(rc == 0, "sdk_missing")
         finally:
             terminate(proc)
-        return android_root(self.env)
+        # Some stable command tools finish without interactive questions.
+        # Require both the owner's scoped response and the installed metadata.
+        approved_inputs(answer, self.job)
+        self.emit("verify_installed_metadata")
+        for name in packages:
+            meta = sdk / name.replace(";", "/") / "package.xml"
+            require(meta.is_file() and not meta.is_symlink(), "sdk_missing")
+            doc = ET.parse(meta)
+            pkg = doc.find(".//{*}localPackage")
+            require(pkg is not None and pkg.get("path") == name, "identity_mismatch")
+            self.emit("check_package", digest=hashlib.sha256(name.encode()).hexdigest())
+            licenses = pkg.findall("{*}uses-license")
+            require(
+                licenses
+                and all(x.get("ref") == "android-sdk-license" for x in licenses),
+                "license_required",
+            )
+            for entry in doc.findall(".//{*}license"):
+                if (
+                    entry.get("id") == "android-sdk-license"
+                    and entry.text
+                    and entry.text.strip()
+                ):
+                    actual = hashlib.sha256(
+                        re.sub(r"\s+", "", entry.text).encode()
+                    ).hexdigest()
+                    if actual != SDK_LICENSE:
+                        self.emit(
+                            "different_license", "license_required", 1, digest=actual
+                        )
+                        raise Blocked("license_required")
+        self.emit("verified_sdk")
+        return sdk
 
     def android_setup(self):
         require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")

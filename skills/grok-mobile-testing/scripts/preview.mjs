@@ -63,6 +63,10 @@ export function serve(dir, job, info, privateKey) {
   const pending = new Map()
   const gate = path.join(dir, 'approve')
   function exit() {
+    if (!host && Date.now() / 1000 < info.until && !fs.existsSync(path.join(dir, 'stop'))) {
+      console.log(JSON.stringify({ error: 'relay_unavailable_before_pairing' }))
+      process.exit(1)
+    }
     for (const file of ['keys', 'approve', 'ticket'])
       try {
         fs.unlinkSync(path.join(dir, file))

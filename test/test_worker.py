@@ -83,3 +83,31 @@ class WorkerTests(unittest.TestCase):
             ]:
                 with self.assertRaises(worker.Blocked):
                     worker.approved_inputs({**a, **delta}, job)
+
+    def test_object_reuse_checks_content(self):
+        with TemporaryDirectory() as d:
+            src = Path(d)
+            isolated = src / "isolated"
+            isolated.mkdir()
+            original = src / "asset"
+            copy = isolated / "asset"
+            original.write_bytes(b"example")
+            expected = worker.digest(original)
+            pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{expected}\nsize 7\n"
+            copy.write_text(pointer)
+            check = worker.Check(
+                dict(profile=dict(kind="native"), os="ios", suite="checks", deadline=0)
+            )
+            check.root = isolated
+            with (
+                patch.object(check, "get", return_value="asset\0"),
+                patch.object(check, "emit") as emit,
+            ):
+                original.write_bytes(b"changed")
+                check.local_objects(src)
+                emit.assert_called_with("lfs_unavailable")
+                self.assertEqual(copy.read_text(), pointer)
+                original.write_bytes(b"example")
+                check.local_objects(src)
+                self.assertEqual(copy.read_bytes(), b"example")
+                emit.assert_called_with("lfs_verified")
