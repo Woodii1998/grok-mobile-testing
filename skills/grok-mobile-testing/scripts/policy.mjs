@@ -117,7 +117,12 @@ export function validateSuite(kind, os, suite) {
   check(['ios', 'android'].includes(os), 'invalid_platform')
   const common = ['smoke', 'tests', 'full']
   check(
-    [...common, ...(kind === 'expo' ? ['jest', 'sqlite', 'types'] : ['core', 'checks'])].includes(suite),
+    [
+      ...common,
+      ...(kind === 'expo'
+        ? ['jest', 'sqlite', 'types', 'checks', 'regression']
+        : ['core', 'checks', 'regression']),
+    ].includes(suite),
     'invalid_suite',
   )
 }

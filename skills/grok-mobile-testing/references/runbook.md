@@ -40,7 +40,11 @@ Use `android` for the second platform. `test` requires `batch`. `update` uses th
 | tests | Smoke plus native XCTest, connected Android tests or configured JVM tests as applicable |
 | full | Tests plus Expo types, SQLite and Jest or the native-core Python suite when present |
 | jest, sqlite, types | Expo only, batch, project Jest, test:sqlite or platform TypeScript |
-| core, checks | Native only, batch, sibling native-core tests or tools/check_docs.py and tools/check_migration.py |
+| core | Native only, batch, sibling native-core tests |
+| checks | Expo docs:check or native tools/check_docs.py and tools/check_migration.py |
+| regression | Batch only, Expo checks, types, SQLite and Jest or native checks and core |
+
+Check whether tests depend on large files tracked by Git LFS. The isolated checkout retains LFS pointers and does not download separate LFS objects. Do not certify coverage that requires them.
 
 The Expo runner expects Bun 1.3.7, a frozen lockfile, a dev client with the configured link scheme and committed native projects. It runs the platform resolution test when present. Native projects use Xcode Debug and Gradle Debug directly. Android needs accessible KVM, preaccepted SDK terms, SDK tools, JDK 17, a writable SDK and an x86_64 API 35 image. Missing tools may require a different prepared image. No license input is supplied. A simulator bundle or debug APK does not verify production signing or physical sensors.
 

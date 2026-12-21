@@ -243,6 +243,7 @@ class Check:
             {
                 "CI": "1",
                 "GIT_TERMINAL_PROMPT": "0",
+                "GIT_LFS_SKIP_SMUDGE": "1",
                 "EXPO_NO_TELEMETRY": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "COCOAPODS_DISABLE_STATS": "true",
@@ -301,7 +302,52 @@ class Check:
                 raise Blocked("timeout")
             if not quiet or rc:
                 self.emit(step, "ok" if not rc else "failed", rc, time.monotonic() - t)
+            if rc != 0 and not capture:
+                log.seek(max(0, log.tell() - 1000000))
+                message = log.read().lower()
+                hints = {
+                    "git_lfs": b"git-lfs",
+                    "pod_conflict": b"compatible versions for pod",
+                    "network": b"could not resolve",
+                    "repository_access": b"authentication failed",
+                    "compiler": b"compile failed",
+                    "swift_compile": b"swiftcompile",
+                    "linker": b"linker command failed",
+                    "simulator_unavailable": b"unable to find a destination",
+                    "missing_runtime": b"runtime is unavailable",
+                    "script_phase": b"phasescriptexecution failed",
+                    "dependency": b"could not resolve all",
+                    "gradle_daemon": b"daemon disappeared",
+                    "missing_path": b"no such file",
+                    "license_prompt": b"license agreement",
+                    "storage": b"no space left",
+                    "permission": b"permission denied",
+                    "unsupported_version": b"unsupported version",
+                    "provisioning": b"provisioning profile",
+                    "tool_missing": b"command not found",
+                    "missing_import": b"no module named",
+                    "missing_module": b"cannot find module",
+                    "unsupported_format": b"invalid source release",
+                    "memory": b"outofmemoryerror",
+                    "duplicate": b"duplicate class",
+                }
+                for key, value in hints.items():
+                    if value in message:
+                        self.emit("hint_" + key, "failed", rc)
             require(rc == 0)
+            if step in ("jest", "native_core", "xctest"):
+                log.seek(max(0, log.tell() - 100000))
+                output = log.read().decode("utf8", "replace")
+                pattern = {
+                    "jest": r"Tests:\s+[^\n]*?([0-9]+) total",
+                    "native_core": r"Ran ([0-9]+) tests? in",
+                    "xctest": r"Executed ([0-9]+) tests?,? with",
+                }[step]
+                counts = re.findall(pattern, output)
+                if counts:
+                    count = max(map(int, counts))
+                    self.emit(step + "_summary", tests=count)
+                    require(count > 0)
             if capture:
                 log.seek(0)
                 return log.read(4000000).decode("utf8", "replace").strip()
@@ -338,6 +384,7 @@ class Check:
             str(self.root),
             cwd=HERE,
         )
+        self.emit("lfs_pointers_only")
         self.run(
             "detach",
             "git",
@@ -364,6 +411,26 @@ class Check:
             b = bun(self.os, "1.3.7")
             self.env["PATH"] = str(b) + ":" + self.env["PATH"]
             self.run("dependencies", "bun", "install", "--frozen-lockfile")
+        if self.suite == "regression":
+            failed = False
+            for suite in (
+                ["checks", "types", "sqlite", "jest"]
+                if self.expo
+                else ["checks", "core"]
+            ):
+                self.suite = suite
+                try:
+                    self.project_tests()
+                except Blocked as e:
+                    if str(e) != "failed":
+                        raise
+                    failed = True
+            self.suite = "regression"
+            require(not failed)
+        else:
+            self.project_tests()
+
+    def project_tests(self):
         if self.suite in ("core", "full") and not self.expo:
             core = inside(
                 self.root, str(Path(self.profile["ios"]["dir"]).parent / "native-core")
@@ -380,13 +447,16 @@ class Check:
                     "-p",
                     "test_*.py",
                 )
-        if self.suite == "checks":
+        if self.suite == "checks" and self.expo:
+            self.run("check_docs", "bun", "run", "docs:check")
+        if self.suite == "checks" and not self.expo:
             for step in ["check_docs", "check_migration"]:
                 self.run(
                     step, "python3", str(inside(self.root, "tools/" + step + ".py"))
                 )
         if self.expo:
             if self.suite in ("types", "full"):
+                self.run("types_base", "bun", "x", "tsc", "--noEmit")
                 self.run(
                     "types",
                     "bun",
