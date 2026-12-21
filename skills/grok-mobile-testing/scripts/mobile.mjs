@@ -274,16 +274,41 @@ export function parsePage(text, id) {
   }
   return { events, envelope }
 }
+export async function triggerOnce(api, dir, state) {
+  const base = '/' + state.env + '/builds'
+  const current = await api(base + '?limit=10')
+  check(Array.isArray(current.items) && !current.items.length, 'build_already_exists')
+  check(Date.now() / 1000 < state.job.admitUntil && !fs.existsSync(path.join(dir, 'stop')), 'job_closed')
+  const lock = path.join(dir, 'trigger')
+  try {
+    fs.writeFileSync(lock, 'requested', { flag: 'wx', mode: 0o600 })
+  } catch {
+    check(false, 'request_already_attempted')
+  }
+  const b = await api(base, { draft: true })
+  check(b.environmentId === state.env && /^bld-[\w-]{8,80}$/.test(b.id), 'unconfirmed_build')
+  state.build = b.id
+  save(dir, 'state', state)
+  return { run: state.job.id, build: b.id, phase: 'requested' }
+}
 async function status(s, dir, state) {
   await owned(s, state)
   const base = '/' + state.env + '/builds'
   const id = state.job.id
-  const builds = (await s.api(base + '?limit=10')).items.filter(
-    (x) => x.environmentId === state.env && x.trigger === 'CONFIG_CHANGE',
-  )
-  if (!builds.length) return { run: id, phase: 'waiting' }
+  const builds = (await s.api(base + '?limit=10')).items
+  const requested = fs.existsSync(path.join(dir, 'trigger'))
+  if (!builds.length) return { run: id, phase: requested ? 'waiting' : 'needs_trigger' }
   check(builds.length === 1, 'multiple_builds')
   const b = builds[0]
+  check(
+    b.environmentId === state.env &&
+      (state.build
+        ? b.id === state.build
+        : requested
+          ? b.trigger === 'MANUAL' && b.draft === true
+          : ['CONFIG_CHANGE', 'RECURRING'].includes(b.trigger)),
+    'unrecognized_build',
+  )
   check(/^bld-[\w-]{8,80}$/.test(b.id) && /^[A-Z_]{2,40}$/.test(b.status), 'bad_build')
   const refs = b.repoCommits || []
   if (refs.length)
@@ -422,6 +447,13 @@ async function main([op, ...args]) {
   const state = read(path.join(dir, 'state'))
   check(state.job.id === id, 'state_mismatch')
   if (Date.now() / 1000 >= state.job.deadline) cleanup(dir)
+  if (op === 'trigger') {
+    check(args.length === 2 && code === '--approved', 'explicit_approval_required')
+    check(checkSource(state.job.profile) === state.job.sha, 'main_changed')
+    const s = await session()
+    await owned(s, state)
+    return output(await triggerOnce(s.api, dir, state))
+  }
   if (op === 'artifacts') return output(read(path.join(dir, 'result.json'), 200000))
   if (op === 'pair') {
     check(/^[0-9a-f]{12}$/.test(code) && fs.existsSync(path.join(dir, 'live')), 'not_pairable')
@@ -450,12 +482,13 @@ async function main([op, ...args]) {
     return output({ local: 'stopped', remote: 'bounded_by_deadline' })
   }
   check(['status', 'resume', 'watch'].includes(op), 'unknown_operation')
+  const s = await session(false)
   do {
-    const s = await session(false)
     const r = await status(s, dir, state)
     output(r)
     if (
       op !== 'watch' ||
+      r.phase === 'needs_trigger' ||
       r.previewAvailable ||
       ['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED'].includes(r.phase)
     )

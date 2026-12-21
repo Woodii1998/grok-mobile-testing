@@ -21,10 +21,14 @@ node "$cli" doctor "$profile" "$repo"
 node "$cli" plan "$profile" "$repo" "$app_sha" ios tests view "$skill_sha"
 node "$cli" start "$profile" "$repo" "$app_sha" ios tests view "$skill_sha" --approved
 node "$cli" status "$id"
+# Only when status reports needs_trigger and no Build exists
+node "$cli" trigger "$id" --approved
 node "$cli" watch "$id"
 node "$cli" resume "$id"
 node "$cli" artifacts "$id"
 ```
+
+Environment creation may leave the Build list empty. After checking for a pending provider job, use trigger once to request a draft Build. It refuses existing Builds and records the attempt before sending. If the response is ambiguous, inspect status and never remove the request lock. Run status again after watch for a fresh quota reading.
 
 Skip login when already authenticated. The login command starts a short-lived loopback redirect to the SDK provider and requests a two-hour key. Verify the account in that browser. Do not share callback links. Private state lives under `~/.local/state/grok-mobile-testing`. The default SDK store is `auth.json` there. For an already provisioned temporary SDK file, set `MOBILE_SDK_STORE` outside the project when invoking the other commands. Remove only your temporary credential file after use. Local deletion does not revoke a server key.
 

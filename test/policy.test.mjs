@@ -140,3 +140,28 @@ test('sealed metadata is scoped to a live run and expected host', () => {
   ])
     assert.throws(() => open(change))
 })
+
+test('manual trigger rejects duplicate and ambiguous submissions', async () => {
+  const { triggerOnce } = await import('../skills/grok-mobile-testing/scripts/mobile.mjs')
+  const os = await import('node:os')
+  const dir = fs.mkdtempSync(os.tmpdir() + '/mobile-test-')
+  const state = { env: crypto.randomUUID(), job: { id, admitUntil: Date.now() / 1000 + 60 } }
+  let submitted = 0
+  try {
+    await assert.rejects(
+      triggerOnce(async () => ({ items: [{}] }), dir, state),
+      /already_exists/,
+    )
+    const api = async (_, body) => {
+      if (!body) return { items: [] }
+      submitted++
+      assert.deepEqual(body, { draft: true })
+      throw new Error('transport')
+    }
+    await assert.rejects(triggerOnce(api, dir, state), /transport/)
+    await assert.rejects(triggerOnce(api, dir, state), /already_attempted/)
+    assert.equal(submitted, 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true })
+  }
+})
