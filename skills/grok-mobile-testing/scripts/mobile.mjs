@@ -62,7 +62,7 @@ export async function session(launch = true) {
     if (launch) throw e
   }
   const owner = launch ? account(who, me, usage).owner : identity(who, me)
-  const api = async (url, body) => {
+  const once = async (url, body) => {
     const response = await fetch('https://api.cursor.com/v1/environments' + url, {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
@@ -74,6 +74,22 @@ export async function session(launch = true) {
     const buf = await response.text()
     check(buf.length < 10000000, 'oversized_response')
     return JSON.parse(buf)
+  }
+  const api = async (url, body) => {
+    if (body !== undefined) return once(url, body)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await once(url)
+      } catch (e) {
+        if (
+          attempt === 2 ||
+          (!['TimeoutError', 'TypeError'].includes(e.name) &&
+            !/^environment_api_50[0234]$/.test(e.safe || ''))
+        )
+          throw e
+        await wait(1500 * (attempt + 1))
+      }
+    }
   }
   return { api, owner, used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null }
 }

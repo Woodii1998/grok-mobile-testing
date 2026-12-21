@@ -97,6 +97,7 @@ def bun(os_name, version):
         BUN[arch, version],
     )
     extract_binary(archive, "bun", folder / "bun")
+    (folder / "bunx").symlink_to("bun")
     return folder
 
 
@@ -375,6 +376,25 @@ class Check:
                 message = log.read().lower()
                 hints = {
                     "git_lfs": b"git-lfs",
+                    "missing_file": b"the file doesn",
+                    "sim_launch": b"failed to launch",
+                    "sim_boot": b"unable to boot",
+                    "sim_connect": b"failed to establish communication",
+                    "sim_timeout": b"early unexpected exit",
+                    "test_runner": b"test runner",
+                    "test_host": b"test host",
+                    "test_crash": b"crashed",
+                    "bundle_load": b"failed to load",
+                    "test_start": b"testing started",
+                    "xctest_case": b"test case '-[",
+                    "test_install": b"failed to install",
+                    "gradle_resolve": b"could not find",
+                    "no_activity": b"activity class",
+                    "gradle_compile": b"compilation failed",
+                    "unsupported_jdk": b"unsupported class file",
+                    "corrupt_download": b"checksum",
+                    "wrong_version": b"incompatible version",
+                    "storage_assert": b"private payload tracked",
                     "data_digest": b"resource object changed",
                     "assertion": b"assertionerror",
                     "python_syntax": b"syntaxerror",
@@ -413,6 +433,24 @@ class Check:
                     "memory": b"outofmemoryerror",
                     "duplicate": b"duplicate class",
                 }
+                if step == "check_migration":
+                    frames = re.findall(rb'check_migration[.]py", line (\d+)', message)
+                    if frames:
+                        self.emit(
+                            "assertion_line_" + frames[-1].decode()[:5], "failed", rc
+                        )
+                if step == "xctest":
+                    for case in set(
+                        re.findall(
+                            rb"test case '-\[[^\]]+ (test[a-z0-9_]+)\]' failed", message
+                        )
+                    ):
+                        self.emit(
+                            "failed_case",
+                            "failed",
+                            rc,
+                            digest=hashlib.sha256(case).hexdigest(),
+                        )
                 for key, value in hints.items():
                     if value in message:
                         self.emit("hint_" + key, "failed", rc)
@@ -532,7 +570,16 @@ class Check:
     def prepare(self):
         if self.expo:
             b = bun(self.os, "1.3.7")
+            if self.os == "android":
+                archive = b / "node.tgz"
+                download(
+                    "https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-24.22.1.tgz",
+                    archive,
+                    "ogMoFZRQLCX7VpzQAtfs7q0DVFa7D79LKhmttHZNGJrz0Yp5/LtU0MISM7gvThSo6AbVelac9uVu9Jfm1464ow==",
+                )
+                extract_binary(archive, "node", b / "node")
             self.env["PATH"] = str(b) + ":" + self.env["PATH"]
+            require(shutil.which("bunx", path=self.env["PATH"]), "missing_tool")
             self.run("dependencies", "bun", "install", "--frozen-lockfile")
         if self.suite == "regression":
             failed = False
@@ -1051,15 +1098,42 @@ class Check:
             "build", *cmd, "CODE_SIGNING_ALLOWED=NO", "build", cwd=ios, timeout=1800
         )
         if not self.expo and self.suite in ("tests", "full"):
-            self.run(
-                "xctest",
-                *cmd,
-                "-parallel-testing-enabled",
-                "NO",
-                "test",
-                cwd=ios,
-                timeout=1500,
-            )
+            bundle = HERE / "test.xcresult"
+            try:
+                self.run(
+                    "xctest",
+                    *cmd,
+                    "-parallel-testing-enabled",
+                    "NO",
+                    "-resultBundlePath",
+                    str(bundle),
+                    "test",
+                    cwd=ios,
+                    timeout=1500,
+                )
+            finally:
+                if bundle.is_dir():
+                    try:
+                        data = json.loads(
+                            self.get(
+                                "xcrun",
+                                "xcresulttool",
+                                "get",
+                                "test-results",
+                                "summary",
+                                "--path",
+                                str(bundle),
+                            )
+                        )
+                        self.emit(
+                            "test_totals",
+                            tests=int(data["totalTestCount"]),
+                            failures=int(data["failedTests"]),
+                            skipped=int(data["skippedTests"]),
+                        )
+                    except (KeyError, ValueError, Blocked):
+                        self.emit("summary_unavailable")
+
         if self.expo:
             lock.write_bytes(saved)
         app = self.profile["app"]
