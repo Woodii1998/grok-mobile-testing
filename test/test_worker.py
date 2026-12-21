@@ -48,3 +48,38 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["stdin"], worker.subprocess.DEVNULL)
             self.assertFalse(spawn.call_args.kwargs.get("shell"))
             self.assertEqual(spawn.call_args.args[0], ("tool", "one argument"))
+
+    def test_license_stops_on_substitutions(self):
+        for message in [
+            "Accept?",
+            "License android-sdk-license:\nother\nAccept?",
+            "License android-sdk-license:\nother\nAccept? Accept?",
+        ]:
+            with self.assertRaisesRegex(worker.Blocked, "license_required"):
+                worker.match_license(message, worker.SDK_LICENSE)
+
+    def test_scope_and_expiry(self):
+        job = dict(
+            os="android",
+            profile=dict(repo="example-org/orbit"),
+            sha="a" * 40,
+            deadline=100,
+        )
+        with patch.object(worker.time, "time", return_value=10):
+            a = dict(
+                answer="y",
+                repo=job["profile"]["repo"],
+                sha=job["sha"],
+                digest=worker.SDK_LICENSE,
+                until=40,
+            )
+            worker.approved_inputs(a, job)
+            for delta in [
+                dict(until=0),
+                dict(until=150),
+                dict(sha="b" * 40),
+                dict(answer=""),
+                dict(repo="example-org/comet"),
+            ]:
+                with self.assertRaises(worker.Blocked):
+                    worker.approved_inputs({**a, **delta}, job)

@@ -165,3 +165,19 @@ test('manual trigger rejects duplicate and ambiguous submissions', async () => {
     fs.rmSync(dir, { recursive: true })
   }
 })
+
+test('a project configuration cannot supply an SDK answer', async () => {
+  const { sdkInput } = await import('../skills/grok-mobile-testing/scripts/mobile.mjs')
+  const job = {
+    os: 'android',
+    profile: p,
+    sha: ref,
+    suite: 'tests',
+    deadline: Math.floor(Date.now() / 1000) + 60,
+  }
+  assert.throws(() => profile({ ...p, sdkInput: {} }, p.repo))
+  assert.throws(() =>
+    sdkInput({ repo: p.repo, sha: ref, until: job.deadline, answer: 'y', digest: 'a'.repeat(64) }, job),
+  )
+  assert.throws(() => sdkInput({}, job))
+})

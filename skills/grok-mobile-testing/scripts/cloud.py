@@ -106,6 +106,74 @@ def inside(root, rel):
     return f
 
 
+SDK_LICENSE = "04014192ecec9cc6ad88bf0495cce9be4b8f715471cd514c2ee1e3f827b4583e"
+
+
+def match_license(text, expected):
+    # Ignore rendering whitespace, never differences in wording or multiple prompts.
+    require(
+        expected == SDK_LICENSE
+        and text.count("License android-sdk-license:") == 1
+        and text.count("Accept?") == 1,
+        "license_required",
+    )
+    body = (
+        text.split("License android-sdk-license:", 1)[1].split("Accept?", 1)[0].strip()
+    )
+    body = re.sub(r"\A-{4,}\s*|\s*-{4,}\Z", "", body)
+    require(
+        hashlib.sha256(re.sub(r"\s+", "", body).encode()).hexdigest() == expected,
+        "license_required",
+    )
+
+
+def approved_inputs(answer, job):
+    require(
+        isinstance(answer, dict)
+        and answer.get("sha") == job["sha"]
+        and answer.get("repo") == job["profile"]["repo"]
+        and job["os"] == "android"
+        and answer.get("digest") == SDK_LICENSE
+        and answer.get("answer") == "y"
+        and time.time() < answer.get("until", 0) <= job["deadline"],
+        "license_required",
+    )
+
+
+def verify_packages(packages):
+    from urllib.parse import urlparse
+
+    base = "https://dl.google.com/android/repository/"
+    found = set()
+    for tail in ["repository2-3.xml", "sys-img/google_apis/sys-img2-3.xml"]:
+        with urllib.request.urlopen(base + tail, timeout=45) as r:
+            require(urlparse(r.url).scheme == "https", "identity_mismatch")
+            doc = ET.fromstring(r.read(8000000))
+        terms = doc.find("license[@id='android-sdk-license']")
+        require(
+            terms is not None
+            and hashlib.sha256(re.sub(r"\s+", "", terms.text).encode()).hexdigest()
+            == SDK_LICENSE,
+            "license_required",
+        )
+        for entry in doc.findall("remotePackage"):
+            name = entry.get("path")
+            if name in packages and entry.find("channelRef").get("ref") == "channel-0":
+                require(
+                    entry.find("uses-license").get("ref") == "android-sdk-license",
+                    "license_required",
+                )
+                require(
+                    all(
+                        x.get("path") in packages
+                        for x in entry.findall("dependencies/dependency")
+                    ),
+                    "license_required",
+                )
+                found.add(name)
+    require(found == set(packages), "license_required")
+
+
 def android_root(env):
     locations = [
         env.get("ANDROID_SDK_ROOT"),
@@ -491,10 +559,114 @@ class Check:
                         "--ci",
                     )
 
+    def provision(self, packages, answer):
+        approved_inputs(answer, self.job)
+        verify_packages(packages + ["cmdline-tools;latest"])
+        self.emit("stable_manifest")
+        sdk = HERE / "sdk"
+        sdk.mkdir()
+        cli = HERE / "command-tools.zip"
+        download(
+            "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip",
+            cli,
+            "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3",
+        )
+        self.run("command_tools", "unzip", "-q", str(cli), "-d", str(HERE), cwd=HERE)
+        cli.unlink()
+        (sdk / "cmdline-tools").mkdir()
+        (HERE / "cmdline-tools").rename(sdk / "cmdline-tools/latest")
+        java = Path("/usr/lib/jvm/java-17-openjdk-amd64")
+        if not java.is_dir():
+            java = HERE / "jdk"
+            java.mkdir()
+            archive = HERE / "jdk.tar.gz"
+            download(
+                "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+                archive,
+                "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4",
+            )
+            self.run(
+                "jdk",
+                "tar",
+                "-xzf",
+                str(archive),
+                "--strip-components=1",
+                "-C",
+                str(java),
+                cwd=HERE,
+            )
+            archive.unlink()
+        self.env.update(
+            JAVA_HOME=str(java), ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk)
+        )
+        manager = sdk / "cmdline-tools/latest/bin/sdkmanager"
+        args = [
+            str(manager),
+            "--sdk_root=" + str(sdk),
+            "--channel=0",
+            "--install",
+            *packages,
+        ]
+        self.emit("begin_sdk_packages")
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            args,
+            cwd=HERE,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        self.children.append(proc)
+        received = b""
+        delivered = False
+        try:
+            while chunk := proc.stdout.read1(32768):
+                if delivered:
+                    if b"Accept?" in chunk:
+                        raise Blocked("license_required")
+                    continue
+                received += chunk
+                require(len(received) < 2000000, "license_required")
+                if b"Accept?" in received:
+                    match_license(received.decode("utf-8", "strict"), answer["digest"])
+                    approved_inputs(answer, self.job)
+                    proc.stdin.write(answer["answer"].encode("ascii") + b"\n")
+                    proc.stdin.close()
+                    delivered = True
+                    self.emit("response_delivered")
+            rc = proc.wait(timeout=30)
+            self.emit(
+                "sdk_packages", "failed" if rc else "ok", rc, time.monotonic() - started
+            )
+            require(delivered, "license_required")
+            require(rc == 0, "sdk_missing")
+        finally:
+            terminate(proc)
+        return android_root(self.env)
+
     def android_setup(self):
         require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
         self.emit("kvm")
-        sdk = android_root(self.env)
+        ndk = self.profile["android"]["ndk"]
+        image = "system-images;android-35;google_apis;x86_64"
+        packages = [
+            "platform-tools",
+            "emulator",
+            "platforms;android-36",
+            "build-tools;35.0.0",
+            "build-tools;36.0.0",
+            "cmake;3.22.1",
+            "ndk;" + ndk,
+            image,
+        ]
+        answer = self.job.get("sdkInput")
+        sdk = (
+            self.provision(packages, answer)
+            if answer is not None
+            else android_root(self.env)
+        )
         self.env.update(
             ANDROID_HOME=str(sdk),
             ANDROID_SDK_ROOT=str(sdk),
@@ -530,24 +702,13 @@ class Check:
                 ],
             )
         )
-        ndk = self.profile["android"]["ndk"]
-        image = "system-images;android-35;google_apis;x86_64"
-        packages = [
-            "platform-tools",
-            "emulator",
-            "platforms;android-36",
-            "build-tools;35.0.0",
-            "build-tools;36.0.0",
-            "cmake;3.22.1",
-            "ndk;" + ndk,
-            image,
-        ]
         missing = [
             p
             for p in packages
             if not (sdk / p.replace(";", "/") / "package.xml").is_file()
         ]
         if missing:
+            require(answer is None, "sdk_missing")
             require((cli / "sdkmanager").is_file(), "sdk_missing")
             # EOF on stdin. Never supply an affirmative answer to any agreement.
             self.run(

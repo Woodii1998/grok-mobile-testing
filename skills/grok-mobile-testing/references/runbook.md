@@ -46,7 +46,7 @@ Use `android` for the second platform. `test` requires `batch`. `update` uses th
 
 Check whether tests depend on large files tracked by Git LFS. The isolated checkout retains LFS pointers and does not download separate LFS objects. Do not certify coverage that requires them.
 
-The Expo runner expects Bun 1.3.7, a frozen lockfile, a dev client with the configured link scheme and committed native projects. It runs the platform resolution test when present. Native projects use Xcode Debug and Gradle Debug directly. Android needs accessible KVM, preaccepted SDK terms, SDK tools, JDK 17, a writable SDK and an x86_64 API 35 image. Missing tools may require a different prepared image. No license input is supplied. A simulator bundle or debug APK does not verify production signing or physical sensors.
+The Expo runner expects Bun 1.3.7, a frozen lockfile, a dev client with the configured link scheme and committed native projects. It runs the platform resolution test when present. Native projects use Xcode Debug and Gradle Debug directly. Android needs accessible KVM, preaccepted SDK terms, SDK tools, JDK 17, a writable SDK and an x86_64 API 35 image. Missing tools may require a different prepared image. By default no license input is supplied. A simulator bundle or debug APK does not verify production signing or physical sensors.
 
 ## Live review
 
@@ -70,3 +70,12 @@ node "$cli" sweep
 Stop without the flag closes the local preview only. With the flag the CLI removes the run-specific personal environment after owner, repository, name and install hash checks. Use it after recording the final build state. Deletion does not prove immediate machine termination. The worker has a 25-minute admission window and a 75-minute deadline from submission. Provider timeouts may be shorter. Sweep removes expired local relay secrets, including those left after a crash. A Build snapshot cannot preserve running services. Check for leftovers if interrupted.
 
 Status output and the local result file contain filtered evidence only. No APK, app bundle, raw logs, private source, browser content or credentials are downloaded as artifacts. Inspect failed stages by name and exit code. Missing, skipped, incomplete or conflicting evidence must stay unverified. Use an isolated account without production secrets. The remote app and dependencies execute code as the cloud user and must be trusted. Log filtering and path checks are not a sandbox.
+
+
+## Optional Android provisioning
+
+Missing SDKs block the default run. Do not infer consent from a request to test, an earlier install, an online agreement with different text, any repository file or a prior job. The owner must review the exact agreement and explicitly authorize the specific repositories and temporary installs. Decline or missing consent means stop.
+
+The optional installer supports stable packages under the single `android-sdk-license` entry in [Google's repository metadata](https://dl.google.com/android/repository/repository2-3.xml) and [Google APIs image metadata](https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml). Check the current website terms as well. Show the owner the complete installer entry. Compare its UTF-8 SHA-256 after removing whitespace to the constant in the trusted worker. Other terms require a new review. The installer uses verified Android command-line tools and a pinned Eclipse Temurin JDK 17 when necessary.
+
+Only after a direct positive response, the operator may transmit it with `--sdk-input` followed by an absolute path after `--approved`. Use a fresh private file in the operator's state directory under `responses/` with 24 random lowercase hex characters and the suffix `.json`. Use mode 0700 for the directory and 0600 for the file. Supply exactly the lowercase `repo`, full app `sha`, reviewed `digest`, the user's single-letter installer `answer` and Unix expiry `until` within the next hour. Never share or commit the record. The CLI consumes the file on submission. The response is sent as part of this temporary environment's configuration. The worker checks the stable manifests, exact prompt text, scope and expiry before delivering a single answer to the requested package install. No bulk license command is run. Remove the temporary environment after collecting evidence.

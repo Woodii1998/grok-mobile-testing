@@ -204,7 +204,39 @@ export function checkSource(p) {
   check(sha.test(value.sha), 'unknown_head')
   return value.sha
 }
-async function launch(p, ref, os, suite, mode, version) {
+export function sdkInput(value, job) {
+  const { repo, sha: commit, answer, digest, until } = value
+  check(
+    job.os === 'android' &&
+      ['tests', 'full', 'smoke'].includes(job.suite) &&
+      repo === job.profile.repo &&
+      commit === job.sha &&
+      digest === '04014192ecec9cc6ad88bf0495cce9be4b8f715471cd514c2ee1e3f827b4583e' &&
+      Number.isSafeInteger(until) &&
+      until > Date.now() / 1000 &&
+      until <= job.deadline &&
+      answer === 'y',
+    'invalid_sdk_response',
+  )
+  return { repo, sha: commit, digest, answer, until }
+}
+function takeInput(file, job) {
+  check(path.isAbsolute(file), 'untrusted_input_path')
+  const dir = secure(path.join(root, 'responses'))
+  check(
+    path.dirname(file) === dir && /^[a-f0-9]{24}\.json$/.test(path.basename(file)),
+    'untrusted_input_path',
+  )
+  const meta = fs.lstatSync(file)
+  check(
+    meta.isFile() && meta.nlink === 1 && meta.uid === process.getuid() && !(meta.mode & 0o077),
+    'unsafe_response',
+  )
+  const data = sdkInput(read(file), job)
+  fs.unlinkSync(file)
+  return data
+}
+async function launch(p, ref, os, suite, mode, version, input) {
   const release = JSON.parse(
     local('gh', ['api', 'repos/' + project + '/commits/' + version, '--jq', '{sha:.sha}']),
   )
@@ -217,7 +249,15 @@ async function launch(p, ref, os, suite, mode, version) {
   authorize(original, p.repo)
   check(original.id === info.envs[0].id, 'environment_mismatch')
   const { dir, job } = newJob(p, ref, os, suite, mode)
-  const install = bootstrap(job, version)
+  let install
+  try {
+    if (input) job.sdkInput = takeInput(input, job)
+    install = bootstrap(job, version)
+    delete job.sdkInput
+  } catch (e) {
+    cleanup(dir)
+    throw e
+  }
   const config = os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
   const name = 'mobile-check-' + job.id
   const record = { job, version, name, owner: s.owner, installHash: sha256(install), usedBefore: s.used }
@@ -249,6 +289,8 @@ async function owned(s, state) {
   const c = typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
   check(
     c &&
+      !e.repoFile &&
+      !c.baseInstall &&
       typeof c.install === 'string' &&
       sha256(c.install) === state.installHash &&
       (state.job.os === 'ios' ? c.platform === 'macos' : c.virtualization === 'nested'),
@@ -437,9 +479,13 @@ async function main([op, ...args]) {
         kind: p.kind,
         configDigest: sha256(JSON.stringify(p)),
       })
-    check(flag === '--approved' && args.length === 8, 'explicit_approval_required')
+    check(
+      flag === '--approved' &&
+        (args.length === 8 || (args.length === 10 && args[8] === '--sdk-input' && args[9])),
+      'explicit_approval_required',
+    )
     check(op !== 'test' || mode === 'batch')
-    return launch(p, ref, os, suite, mode, version)
+    return launch(p, ref, os, suite, mode, version, args[9])
   }
   const [id, code] = args
   check(runId.test(id), 'invalid_run')
