@@ -1,0 +1,92 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import { execFileSync } from 'node:child_process'
+import { check, sha256 } from './policy.mjs'
+
+process.umask(0o077)
+export const kit = fileURLToPath(new URL('../', import.meta.url))
+export const root = path.join(os.homedir(), '.local', 'state', 'grok-mobile-testing')
+export function secure(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = fs.lstatSync(dir)
+  check(st.isDirectory() && st.uid === process.getuid() && !(st.mode & 0o077), 'unsafe_state_directory')
+  return dir
+}
+export const runtime = path.join(root, sha256(fs.readFileSync(path.join(kit, 'package-lock.json'))))
+export const load = createRequire(path.join(runtime, 'package.json'))
+export function local(bin, args, cwd = secure(root), timeout = 40000) {
+  const env = { ...process.env }
+  for (const key of Object.keys(env))
+    if (/^(CURSOR_|GROK_|NODE_OPTIONS|NODE_PATH|GH_HOST|GIT_|npm_config_)/i.test(key)) delete env[key]
+  try {
+    return execFileSync(bin, args, {
+      cwd,
+      timeout,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+      maxBuffer: 4194304,
+    })
+  } catch {
+    check(false, 'local_' + bin.replace(/\W/g, '_') + '_failed')
+  }
+}
+export function setup() {
+  secure(root)
+  if (fs.existsSync(runtime)) {
+    secure(runtime)
+    check(fs.existsSync(path.join(runtime, '.ready')), 'incomplete_runtime')
+    return { ready: true }
+  }
+  const tmp = fs.mkdtempSync(path.join(root, 'install-'))
+  try {
+    for (const f of ['package.json', 'package-lock.json'])
+      fs.copyFileSync(path.join(kit, f), path.join(tmp, f))
+    const lock = JSON.parse(fs.readFileSync(path.join(tmp, 'package-lock.json')))
+    for (const [name, d] of Object.entries(lock.packages))
+      if (name)
+        check(
+          d.resolved?.startsWith('https://registry.npmjs.org/') && d.integrity?.startsWith('sha512-'),
+          'unexpected_dependency',
+        )
+    local(
+      'npm',
+      [
+        'ci',
+        '--ignore-scripts',
+        '--registry=https://registry.npmjs.org',
+        '--no-audit',
+        '--no-fund',
+        '--userconfig=/dev/null',
+      ],
+      tmp,
+      180000,
+    )
+    fs.writeFileSync(path.join(tmp, '.ready'), '1')
+    fs.renameSync(tmp, runtime)
+  } finally {
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true })
+  }
+  return { ready: true }
+}
+export function dependencies() {
+  secure(root)
+  check(fs.existsSync(path.join(runtime, '.ready')), 'setup_required')
+  secure(runtime)
+  for (const k of Object.keys(process.env))
+    if (/^CURSOR_|^GROK_(BACKEND|API|WEBSITE)/.test(k)) delete process.env[k]
+  return load('@cursor/sdk')
+}
+export function save(dir, name, value) {
+  const p = path.join(dir, name)
+  fs.writeFileSync(p + '.new', JSON.stringify(value), { flag: 'wx', mode: 0o600 })
+  fs.renameSync(p + '.new', p)
+}
+export function read(file, limit = 16384) {
+  const st = fs.lstatSync(file)
+  check(st.isFile() && st.size <= limit, 'unsafe_file')
+  return JSON.parse(fs.readFileSync(file, 'utf8'))
+}

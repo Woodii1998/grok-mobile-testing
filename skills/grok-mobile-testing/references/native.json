@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "repo": "example-org/orbit",
+  "kind": "native",
+  "app": "com.example.orbit",
+  "linkScheme": null,
+  "marker": null,
+  "ios": {
+    "dir": "mobile/ios",
+    "project": "Orbit.xcodeproj",
+    "scheme": "Orbit"
+  },
+  "android": {
+    "dir": "mobile/android",
+    "apk": "app/build/outputs/apk/debug/app-debug.apk",
+    "ndk": "27.1.12297006",
+    "channelScript": null,
+    "tasks": []
+  }
+}

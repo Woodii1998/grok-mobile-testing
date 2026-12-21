@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grok Mobile Testing"
+  short_description: "Run native mobile checks on Grok Build"
+  default_prompt: "Use $grok-mobile-testing to check both mobile platforms in Grok Build."

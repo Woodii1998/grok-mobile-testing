@@ -1,0 +1,963 @@
+"""One bounded verification in a disposable Grok Build workspace. Never run on a developer host."""
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+
+Path = pathlib.Path
+HERE = Path(__file__).resolve().parent
+EMU = "def2e0d87a60857ba5a303750bcb7de9f5fc7185"
+EMU_HASH = "823c0a64204a79ae4a1d365a9ece4d05a6b90b88000c83e2a3615d06e29ee99a"
+BUN = {
+    (
+        "darwin-aarch64",
+        "1.3.7",
+    ): "Mh78f4B+vNTOhFpI7RWHRWDqSKTnFXj/MauRx7I/GmNwEfw56sUx98gWRwXyF4lkW+9VNU+33wuw6E+M22W66w==",
+    (
+        "linux-x64",
+        "1.3.7",
+    ): "uttKQ/eIRVGc4uBtLRqmQqXGf57/dmQaF0AEd37RQNRRRd1P/VYnFMiMcVaot3HJ6IFjHjGtcPO9ekT49LxBYQ==",
+    (
+        "linux-x64",
+        "1.3.13",
+    ): "UwttIUXoe9fS+40OcjoaRHgZw+HCPFqBVWEXkXqAJ3W7wA0XPZrWsoMAD9sGh3TaLqrwdiMo5xPogwpXhOtVXA==",
+}
+CF = {
+    "ios": (
+        "darwin-arm64.tgz",
+        "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3",
+    ),
+    "android": (
+        "linux-amd64",
+        "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+    ),
+}
+
+
+class Blocked(Exception):
+    pass
+
+
+def require(ok, code="failed"):
+    if not ok:
+        raise Blocked(code)
+
+
+def digest(file):
+    h = hashlib.sha256()
+    with open(file, "rb") as f:
+        for part in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(part)
+    return h.hexdigest()
+
+
+def download(url, dest, expected):
+    with urllib.request.urlopen(url, timeout=45) as response, dest.open("xb") as out:
+        require(response.url.startswith("https://"))
+        shutil.copyfileobj(response, out)
+    got = (
+        base64.b64encode(hashlib.sha512(dest.read_bytes()).digest()).decode()
+        if len(expected) > 64
+        else digest(dest)
+    )
+    require(got == expected, "identity_mismatch")
+
+
+def extract_binary(archive, name, target):
+    with tarfile.open(archive) as tar:
+        matches = [m for m in tar if m.isfile() and Path(m.name).name == name]
+        require(len(matches) == 1)
+        with tar.extractfile(matches[0]) as source, target.open("xb") as out:
+            shutil.copyfileobj(source, out)
+    target.chmod(0o700)
+
+
+def bun(os_name, version):
+    arch = "darwin-aarch64" if os_name == "ios" else "linux-x64"
+    folder = HERE / ("bun-" + version)
+    folder.mkdir()
+    archive = folder / "tool.tgz"
+    download(
+        f"https://registry.npmjs.org/@oven/bun-{arch}/-/bun-{arch}-{version}.tgz",
+        archive,
+        BUN[arch, version],
+    )
+    extract_binary(archive, "bun", folder / "bun")
+    return folder
+
+
+def inside(root, rel):
+    f = (root / rel).resolve()
+    require(root.resolve() in f.parents, "source_mismatch")
+    return f
+
+
+def android_root(env):
+    locations = [
+        env.get("ANDROID_SDK_ROOT"),
+        env.get("ANDROID_HOME"),
+        Path.home() / "Android/Sdk",
+        "/opt/android-sdk",
+        "/usr/local/lib/android/sdk",
+    ]
+    roots = [
+        Path(s) for s in locations if s and Path(s).is_absolute() and Path(s).is_dir()
+    ]
+    require(roots, "sdk_missing")
+    sdk = roots[0]
+    license_file = sdk / "licenses/android-sdk-license"
+    require(
+        license_file.is_file()
+        and not license_file.is_symlink()
+        and bool(re.fullmatch(r"(?:\s*[0-9a-f]{40}\s*)+", license_file.read_text())),
+        "license_required",
+    )
+    return sdk
+
+
+def input_adapter(folder):
+    # Apply original adapter code only to these reviewed upstream files in a disposable copy.
+    i = folder / "packages/serve-emu/src/input.ts"
+    u = folder / "packages/serve-emu/src/ui/app.tsx"
+    require(
+        digest(i) == "7e969494f3e784fefce3fce8e7c91e7314c2087431d81e6c718ad2ba16797ee1"
+        and digest(u)
+        == "cf115b757111d8e920f2454c6f3709feb4c6f2077f2d04348071b086f8816a7b",
+        "identity_mismatch",
+    )
+    anchor = "  const len = bytes.length;"
+    i.write_text(
+        "// Modified for explicit Unicode paste in a temporary test VM.\n"
+        + i.read_text().replace(
+            anchor,
+            """
+  if (/[^\\x00-\\x7f]/.test(text)) {
+    const message = Buffer.alloc(14 + bytes.length);
+    message.writeUInt8(9, 0);
+    message.writeUInt8(1, 9);
+    message.writeUInt32BE(bytes.length, 10);
+    message.set(bytes, 14);
+    return message;
+  }
+"""
+            + anchor,
+        )
+    )
+    text = (
+        u.read_text()
+        .replace(
+            "      const shortcutKeycode =",
+            """
+      if (e.code === 'KeyV' && (e.ctrlKey || e.metaKey)) return;
+      const shortcutKeycode =""",
+        )
+        .replace(
+            "    const onCompositionEnd =",
+            """
+    const explicitPaste = (event: ClipboardEvent) => {
+      event.preventDefault();
+      const value = event.clipboardData?.getData('text/plain');
+      if (value) send({type:'text',text:value});
+    };
+    const onCompositionEnd =""",
+        )
+    )
+    for method in ["add", "remove"]:
+        before = f'proxy.{method}EventListener("compositionend", onCompositionEnd);'
+        require(text.count(before) == 1)
+        text = text.replace(
+            before,
+            before + f'\n    proxy.{method}EventListener("paste", explicitPaste);',
+        )
+    u.write_text("// Modified for explicit, user-initiated paste.\n" + text)
+
+
+def junit(paths):
+    totals = dict(tests=0, errors=0, failures=0, skipped=0)
+    for p in paths:
+        require(not p.is_symlink() and p.stat().st_size < 16000000)
+        root = ET.parse(p).getroot()
+        for k in totals:
+            totals[k] += int(root.get(k, "0"))
+    return totals
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(4)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        except ProcessLookupError:
+            pass
+
+
+class Check:
+    def __init__(self, request):
+        self.job = request
+        self.profile = request["profile"]
+        self.os = request["os"]
+        self.expo = self.profile["kind"] == "expo"
+        self.suite = request["suite"]
+        self.device = None
+        self.root = HERE / "checkout"
+        self.children = []
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            in {
+                "PATH",
+                "HOME",
+                "LANG",
+                "TMPDIR",
+                "SHELL",
+                "USER",
+                "JAVA_HOME",
+                "ANDROID_HOME",
+                "ANDROID_SDK_ROOT",
+                "DEVELOPER_DIR",
+                "LC_ALL",
+                "LOGNAME",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+            }
+        }
+        self.env.update(
+            {
+                "CI": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+                "EXPO_NO_TELEMETRY": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "COCOAPODS_DISABLE_STATS": "true",
+            }
+        )
+        self.env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + self.env.get(
+            "PATH", "/usr/bin:/bin"
+        )
+
+    def emit(self, step, code="ok", rc=0, seconds=0, **data):
+        print(
+            "GMT1",
+            self.job["id"],
+            json.dumps(
+                dict(step=step, code=code, rc=rc, seconds=round(seconds, 2), **data),
+                separators=(",", ":"),
+            ),
+            flush=True,
+        )
+
+    def run(
+        self,
+        step,
+        *args,
+        cwd=None,
+        timeout=900,
+        env=None,
+        capture=False,
+        spawn=False,
+        quiet=False,
+    ):
+        t = time.monotonic()
+        if not quiet and not spawn:
+            self.emit("begin_" + step)
+        with tempfile.TemporaryFile() as log:
+            proc = subprocess.Popen(
+                args,
+                cwd=cwd or self.root,
+                env=env or self.env,
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL if capture else subprocess.STDOUT,
+                stdout=subprocess.DEVNULL if spawn else log,
+                start_new_session=True,
+            )
+            if spawn:
+                self.children.append(proc)
+                self.emit(step, pid=proc.pid)
+                return proc
+            try:
+                rc = proc.wait(
+                    timeout=min(timeout, max(1, self.job["deadline"] - time.time()))
+                )
+            except subprocess.TimeoutExpired:
+                terminate(proc)
+                self.emit(step, "timeout", 124, time.monotonic() - t)
+                raise Blocked("timeout")
+            if not quiet or rc:
+                self.emit(step, "ok" if not rc else "failed", rc, time.monotonic() - t)
+            require(rc == 0)
+            if capture:
+                log.seek(0)
+                return log.read(4000000).decode("utf8", "replace").strip()
+
+    def get(self, *args, **kw):
+        return self.run("inspect", *args, capture=True, quiet=True, timeout=45, **kw)
+
+    def source(self):
+        wanted = self.job["sha"]
+        require(re.fullmatch("[a-f0-9]{40}", wanted), "source_mismatch")
+        repo = self.profile["repo"].split("/")[-1]
+        candidates = [
+            Path.cwd(),
+            Path.cwd() / repo,
+            Path.cwd() / "repos" / repo,
+            Path("/agent/repos") / repo,
+            Path.home() / "agent/repos" / repo,
+        ]
+        found = next((p for p in candidates if (p / ".git").exists()), None)
+        require(found, "source_mismatch")
+        require(
+            self.get("git", "rev-parse", "HEAD", cwd=found) == wanted
+            and not self.get("git", "status", "--porcelain", cwd=found),
+            "source_mismatch",
+        )
+        self.run(
+            "isolate",
+            "git",
+            "clone",
+            "--local",
+            "--no-hardlinks",
+            "--no-checkout",
+            str(found),
+            str(self.root),
+            cwd=HERE,
+        )
+        self.run(
+            "detach",
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "checkout",
+            "--detach",
+            wanted,
+        )
+        self.run("remove_origin", "git", "remote", "remove", "origin")
+        self.verify()
+        self.emit("source", sha=wanted)
+
+    def verify(self):
+        require(
+            self.get("git", "rev-parse", "HEAD") == self.job["sha"]
+            and not self.get("git", "status", "--porcelain")
+            and not self.get("git", "remote"),
+            "source_mismatch",
+        )
+
+    def prepare(self):
+        if self.expo:
+            b = bun(self.os, "1.3.7")
+            self.env["PATH"] = str(b) + ":" + self.env["PATH"]
+            self.run("dependencies", "bun", "install", "--frozen-lockfile")
+        if self.suite in ("core", "full") and not self.expo:
+            core = inside(
+                self.root, str(Path(self.profile["ios"]["dir"]).parent / "native-core")
+            )
+            if self.suite == "core" or core.is_dir():
+                self.run(
+                    "native_core",
+                    "python3",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    str(core),
+                    "-p",
+                    "test_*.py",
+                )
+        if self.suite == "checks":
+            for step in ["check_docs", "check_migration"]:
+                self.run(
+                    step, "python3", str(inside(self.root, "tools/" + step + ".py"))
+                )
+        if self.expo:
+            if self.suite in ("types", "full"):
+                self.run(
+                    "types",
+                    "bun",
+                    "x",
+                    "tsc",
+                    "--noEmit",
+                    "-p",
+                    f"tsconfig.{self.os}.json",
+                )
+            if self.suite in ("sqlite", "full"):
+                self.run("sqlite", "bun", "run", "test:sqlite")
+            if self.suite in ("jest", "full"):
+                self.run(
+                    "jest",
+                    "node",
+                    "node_modules/jest/bin/jest.js",
+                    "--runInBand",
+                    "--ci",
+                    timeout=1800,
+                )
+            if self.suite in ("smoke", "tests", "full"):
+                test = self.root / "__tests__/config/platform-resolution.test.ts"
+                if test.is_file():
+                    self.run(
+                        "platform",
+                        "node",
+                        "node_modules/jest/bin/jest.js",
+                        str(test),
+                        "--preset",
+                        "jest-expo/" + self.os,
+                        "--runInBand",
+                        "--ci",
+                    )
+
+    def android_setup(self):
+        require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
+        self.emit("kvm")
+        sdk = android_root(self.env)
+        self.env.update(
+            ANDROID_HOME=str(sdk),
+            ANDROID_SDK_ROOT=str(sdk),
+            ANDROID_AVD_HOME=str(HERE / "avd"),
+            ANDROID_SERIAL="emulator-5554",
+            GRADLE_USER_HOME=str(HERE / "gradle"),
+            GRADLE_OPTS="-Dorg.gradle.daemon=false",
+        )
+        (HERE / "avd").mkdir()
+        (HERE / "gradle").mkdir()
+        (HERE / "gradle/gradle.properties").write_text(
+            "android.builder.sdkDownload=false\norg.gradle.daemon=false\n"
+        )
+        jdk = Path("/usr/lib/jvm/java-17-openjdk-amd64")
+        if jdk.is_dir():
+            self.env["JAVA_HOME"] = str(jdk)
+        java = Path(self.env.get("JAVA_HOME", "/nonexistent"))
+        require(
+            (java / "release").exists()
+            and 'JAVA_VERSION="17.' in (java / "release").read_text(),
+            "missing_tool",
+        )
+        cli = sdk / "cmdline-tools/latest/bin"
+        self.env["PATH"] = ":".join(
+            map(
+                str,
+                [
+                    java / "bin",
+                    sdk / "platform-tools",
+                    sdk / "emulator",
+                    cli,
+                    self.env["PATH"],
+                ],
+            )
+        )
+        ndk = self.profile["android"]["ndk"]
+        image = "system-images;android-35;google_apis;x86_64"
+        packages = [
+            "platform-tools",
+            "emulator",
+            "platforms;android-36",
+            "build-tools;35.0.0",
+            "build-tools;36.0.0",
+            "cmake;3.22.1",
+            "ndk;" + ndk,
+            image,
+        ]
+        missing = [
+            p
+            for p in packages
+            if not (sdk / p.replace(";", "/") / "package.xml").is_file()
+        ]
+        if missing:
+            require((cli / "sdkmanager").is_file(), "sdk_missing")
+            # EOF on stdin. Never supply an affirmative answer to any agreement.
+            self.run(
+                "sdk_packages",
+                str(cli / "sdkmanager"),
+                "--sdk_root=" + str(sdk),
+                *missing,
+                timeout=600,
+            )
+            require(
+                all(
+                    (sdk / p.replace(";", "/") / "package.xml").is_file()
+                    for p in missing
+                ),
+                "license_required",
+            )
+        self.run("acceleration", "emulator", "-accel-check")
+        self.run(
+            "avd",
+            "avdmanager",
+            "create",
+            "avd",
+            "-n",
+            "MobileCheck",
+            "-k",
+            image,
+            "-d",
+            "pixel_6",
+        )
+        self.device = "emulator-5554"
+        self.run(
+            "emulator",
+            "emulator",
+            "-avd",
+            "MobileCheck",
+            "-port",
+            "5554",
+            "-no-window",
+            "-no-audio",
+            "-no-boot-anim",
+            "-gpu",
+            "swiftshader_indirect",
+            "-accel",
+            "on",
+            "-no-snapshot",
+            spawn=True,
+        )
+        self.adb = ["adb", "-s", self.device]
+        self.run("wait_device", *self.adb, "wait-for-device", timeout=150)
+        for _ in range(100):
+            if self.get(*self.adb, "shell", "getprop", "sys.boot_completed") == "1":
+                break
+            time.sleep(2)
+        else:
+            raise Blocked("device_missing")
+        abi = self.get(*self.adb, "shell", "getprop", "ro.product.cpu.abi")
+        require(abi == "x86_64", "unsupported_host")
+        self.emit("device", device=self.device, abi=abi)
+        return abi
+
+    def android(self):
+        a = self.profile["android"]
+        abi = self.android_setup()
+        folder = inside(self.root, a["dir"])
+        flags = [
+            "-PreactNativeArchitectures=" + abi,
+            "--max-workers=2",
+            "-Pandroid.builder.sdkDownload=false",
+        ]
+        gradle = [
+            "./gradlew",
+            "--no-daemon",
+            "--max-workers=2",
+            "-Pandroid.builder.sdkDownload=false",
+        ]
+        if a["channelScript"]:
+            runner = ["node", str(inside(self.root, a["channelScript"])), "google-play"]
+            self.run("build", *runner, "build", *flags, timeout=1500)
+            if a["tasks"] and self.suite in ("tests", "full"):
+                self.run("jvm", *runner, "versions", *a["tasks"], *flags)
+        else:
+            self.run(
+                "build",
+                *gradle,
+                ":app:assembleDebug",
+                *flags[:1],
+                cwd=folder,
+                timeout=1500,
+            )
+            if self.suite in ("tests", "full"):
+                self.run(
+                    "android_tests",
+                    *gradle,
+                    *(a["tasks"] or [":app:connectedDebugAndroidTest"]),
+                    cwd=folder,
+                )
+        if self.suite in ("tests", "full"):
+            reports = [
+                p
+                for prefix in ("modules", "config", a["dir"])
+                for p in (self.root / prefix).rglob("TEST-*.xml")
+                if "build" in p.parts
+                and "node_modules" not in p.parts
+                and ("test-results" in p.parts or "androidTest-results" in p.parts)
+            ]
+            result = junit(set(reports))
+            self.emit("junit", **result)
+            require(result["tests"] and not result["failures"] and not result["errors"])
+        apk = inside(folder, a["apk"])
+        require(
+            "debug" in str(apk.relative_to(folder)).lower() and apk.is_file(),
+            "identity_mismatch",
+        )
+        app = self.profile["app"]
+        expected = digest(apk)
+        self.emit("package", digest=expected)
+        self.run("install", *self.adb, "install", "-r", str(apk))
+        line = self.get(*self.adb, "shell", "pm", "path", app)
+        require(
+            re.fullmatch(r"package:/data/app/[a-zA-Z0-9._~+/=-]+/base\.apk", line),
+            "identity_mismatch",
+        )
+        actual = self.get(*self.adb, "shell", "sha256sum", line[8:]).split()[0]
+        require(expected == actual, "identity_mismatch")
+        self.emit("installed", digest=actual)
+        if self.expo:
+            self.metro()
+            self.run(
+                "reverse", *self.adb, "reverse", "--no-rebind", "tcp:8081", "tcp:8081"
+            )
+        self.run(
+            "launch",
+            *self.adb,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-n",
+            app + "/.MainActivity",
+        )
+        if self.expo:
+            self.run(
+                "open_bundle",
+                *self.adb,
+                "shell",
+                "am",
+                "start",
+                "-W",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                self.dev_url(),
+                app,
+            )
+        pid = self.get(*self.adb, "shell", "pidof", app)
+        require(pid.isdecimal(), "identity_mismatch")
+        self.emit("app", pid=int(pid))
+
+    def ios(self):
+        spec = self.profile["ios"]
+        ios = inside(self.root, spec["dir"])
+        project = inside(ios, spec["project"])
+        if self.expo:
+            lock = ios / "Podfile.lock"
+            saved = lock.read_bytes()
+            self.run("pods", "pod", "install", cwd=ios, timeout=900)
+            if lock.read_bytes() != saved:
+                require(
+                    re.sub(rb"(?m)^COCOAPODS: [0-9.]+$", b"", saved)
+                    == re.sub(rb"(?m)^COCOAPODS: [0-9.]+$", b"", lock.read_bytes()),
+                    "source_mismatch",
+                )
+                self.emit("pod_metadata_changed")
+        sim = ["xcrun", "simctl"]
+        devices = json.loads(self.get(*sim, "list", "devices", "available", "-j"))[
+            "devices"
+        ]
+        candidates = [
+            d
+            for k in sorted(devices, reverse=True)
+            if ".iOS-" in k
+            for d in devices[k]
+            if d["name"].startswith("iPhone") and d["state"] == "Shutdown"
+        ]
+        require(candidates, "device_missing")
+        self.device = candidates[0]["udid"]
+        require(re.fullmatch("[a-fA-F0-9-]{36}", self.device), "device_missing")
+        self.run("boot", *sim, "bootstatus", self.device, "-b", timeout=240)
+        self.emit("device", device=self.device)
+        derived = HERE / "derived"
+        cmd = [
+            "xcodebuild",
+            "-workspace" if project.suffix == ".xcworkspace" else "-project",
+            str(project),
+            "-scheme",
+            spec["scheme"],
+            "-configuration",
+            "Debug",
+            "-derivedDataPath",
+            str(derived),
+            "-destination",
+            "platform=iOS Simulator,id=" + self.device,
+        ]
+        self.run(
+            "build", *cmd, "CODE_SIGNING_ALLOWED=NO", "build", cwd=ios, timeout=1800
+        )
+        if not self.expo and self.suite in ("tests", "full"):
+            self.run(
+                "xctest",
+                *cmd,
+                "-parallel-testing-enabled",
+                "NO",
+                "test",
+                cwd=ios,
+                timeout=1500,
+            )
+        if self.expo:
+            lock.write_bytes(saved)
+        app = self.profile["app"]
+        products = derived / "Build/Products/Debug-iphonesimulator"
+        matches = []
+        for item in products.glob("*.app"):
+            info = plistlib.loads((item / "Info.plist").read_bytes())
+            if info.get("CFBundleIdentifier") == app:
+                matches.append((item, info["CFBundleExecutable"]))
+        require(len(matches) == 1, "identity_mismatch")
+        package, binary = matches[0]
+        h = digest(inside(package, binary))
+        self.emit("package", digest=h)
+        self.run("install", *sim, "install", self.device, str(package), timeout=240)
+        installed = Path(self.get(*sim, "get_app_container", self.device, app, "app"))
+        require(digest(inside(installed, binary)) == h, "identity_mismatch")
+        self.emit("installed", digest=h)
+        if self.expo:
+            self.metro()
+        launch = self.run("launch", *sim, "launch", self.device, app, capture=True)
+        require(
+            launch.startswith(app + ": ") and launch.split()[-1].isdecimal(),
+            "identity_mismatch",
+        )
+        self.emit("app", pid=int(launch.split()[-1]))
+        if self.expo:
+            self.run("open_bundle", *sim, "openurl", self.device, self.dev_url())
+
+    def dev_url(self):
+        return (
+            self.profile["linkScheme"]
+            + "://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+        )
+
+    def metro(self):
+        env = dict(self.env)
+        env.pop("CI", None)
+        env["NODE_OPTIONS"] = "--require=" + str(HERE / "metro.cjs")
+        wrapper = self.profile["android"]["channelScript"]
+        cmd = (
+            ["node", wrapper, "google-play", "start"]
+            if self.os == "android" and wrapper
+            else ["bun", "x", "expo", "start", "--dev-client"]
+        )
+        proc = self.run(
+            "metro", *cmd, "--localhost", "--port", "8081", env=env, spawn=True
+        )
+        self.probe(proc, 8081, "/status")
+        self.emit(
+            "metro_source", sha=self.get("git", "rev-parse", "HEAD"), pid=proc.pid
+        )
+
+    def probe(self, proc, port, route):
+        for _ in range(100):
+            require(proc.poll() is None, "not_ready")
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    f"http://127.0.0.1:{port}{route}", timeout=3
+                ) as response:
+                    body = response.read(200000)
+                    if port == 8081:
+                        require(b"packager-status:running" in body, "not_ready")
+                    if port == 3300:
+                        require(
+                            json.loads(body)["serial"] == self.device,
+                            "identity_mismatch",
+                        )
+                    self.emit("reachable", pid=proc.pid)
+                    return
+            except OSError:
+                time.sleep(1)
+        raise Blocked("not_ready")
+
+    def mirror(self):
+        self.run(
+            "mirror_dependencies",
+            "npm",
+            "ci",
+            "--ignore-scripts",
+            "--no-fund",
+            "--no-audit",
+            "--registry=https://registry.npmjs.org",
+            "--userconfig=/dev/null",
+            cwd=HERE,
+        )
+        if self.os == "ios":
+            proc = self.run(
+                "mirror",
+                str(HERE / "node_modules/.bin/serve-sim"),
+                "--host",
+                "127.0.0.1",
+                "-p",
+                "3200",
+                "--codec",
+                "mjpeg",
+                self.device,
+                cwd=HERE,
+                spawn=True,
+            )
+            self.probe(proc, 3200, "/")
+        else:
+            work = HERE / "serve-emu"
+            work.mkdir()
+            archive = HERE / "mirror.tgz"
+            download(
+                "https://codeload.github.com/expo/serve-emu/tar.gz/" + EMU,
+                archive,
+                EMU_HASH,
+            )
+            self.run(
+                "unpack",
+                "tar",
+                "-xzf",
+                str(archive),
+                "--strip-components=1",
+                "-C",
+                str(work),
+            )
+            input_adapter(work)
+            env = dict(self.env)
+            env["PATH"] = str(bun(self.os, "1.3.13")) + ":" + env["PATH"]
+            self.run(
+                "mirror_install",
+                "bun",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                cwd=work,
+                env=env,
+            )
+            self.run(
+                "mirror_setup",
+                "bun",
+                "run",
+                "--filter",
+                "serve-emu",
+                "setup",
+                cwd=work,
+                env=env,
+            )
+            proc = self.run(
+                "mirror",
+                "bun",
+                "run",
+                "packages/serve-emu/src/cli.ts",
+                "-s",
+                self.device,
+                "--host",
+                "127.0.0.1",
+                "-p",
+                "3300",
+                "--stream-mode",
+                "scrcpy",
+                cwd=work,
+                env=env,
+                spawn=True,
+            )
+            self.probe(proc, 3300, "/health")
+        suffix, h = CF[self.os]
+        binary = HERE / "cloudflared"
+        name = "cloudflared-" + suffix
+        file = HERE / name if self.os == "ios" else binary
+        download(
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/"
+            + name,
+            file,
+            h,
+        )
+        if self.os == "ios":
+            extract_binary(file, "cloudflared", binary)
+        binary.chmod(0o700)
+        relay = subprocess.Popen(
+            ["node", str(HERE / "relay.cjs")],
+            cwd=HERE,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.children.append(relay)
+        relay.stdin.write(json.dumps(self.job).encode())
+        relay.stdin.close()
+        if self.job["preview"] == "refresh":
+            marker = inside(self.root, self.profile["marker"])
+            original = marker.read_bytes()
+            require(original.count(b"{title}") == 1, "source_mismatch")
+            change = original.replace(
+                b"{title}", b"{title} [HMR-" + self.job["id"][:5].encode() + b"]"
+            )
+            time.sleep(100)
+            require(
+                relay.poll() is None and marker.read_bytes() == original, "not_ready"
+            )
+            try:
+                marker.write_bytes(change)
+                self.emit("marker_applied")
+                time.sleep(60)
+            finally:
+                if marker.read_bytes() == change:
+                    marker.write_bytes(original)
+            self.emit("marker_removed")
+        require(relay.wait(timeout=980) == 0, "not_ready")
+
+    def execute(self):
+        require(
+            (platform.system(), platform.machine())
+            == (("Darwin", "arm64") if self.os == "ios" else ("Linux", "x86_64")),
+            "unsupported_host",
+        )
+        require(time.time() < self.job["admitUntil"], "expired")
+        self.source()
+        self.emit("prepare")
+        self.prepare()
+        if self.suite in ("smoke", "tests", "full"):
+            if self.os == "ios":
+                self.ios()
+            else:
+                self.android()
+            self.verify()
+            if self.job["preview"] != "batch":
+                self.mirror()
+        self.verify()
+
+    def close(self):
+        for proc in reversed(self.children):
+            terminate(proc)
+        if self.os == "ios" and self.device:
+            try:
+                self.run(
+                    "shutdown", "xcrun", "simctl", "shutdown", self.device, timeout=45
+                )
+            except Exception:
+                self.emit("shutdown", "failed", 1)
+
+
+def main():
+    if sys.argv[1:] != ["--cloud"] or not HERE.name.startswith("mobile-check-"):
+        return 2
+    request = json.load(sys.stdin)
+    run = Check(request)
+
+    def timeout(*_):
+        raise Blocked("timeout")
+
+    signal.signal(signal.SIGALRM, timeout)
+    signal.signal(signal.SIGTERM, timeout)
+    signal.alarm(max(1, int(request["deadline"] - time.time())))
+    try:
+        run.execute()
+    except Blocked as e:
+        run.emit("blocked", str(e), 1)
+        return 1
+    except FileNotFoundError:
+        run.emit("blocked", "missing_tool", 1)
+        return 1
+    except Exception:
+        run.emit("blocked", "failed", 1)
+        return 1
+    finally:
+        signal.alarm(0)
+        run.close()
+    run.emit("complete")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,64 @@
+# Runbook
+
+## Trust and prerequisites
+
+Use a reviewed installation on a trusted macOS or Linux host with Node 24+, npm, authenticated GitHub CLI and Grok CLI. Use the user-approved account and project, a clean published main commit, existing personal single-repository access, Ultra with metered usage disabled and enough available quota. Unknown or partial quota results block launch. The 90% threshold is a safety margin, not a spending limit. Check current provider terms separately. This tool uses the official SDK for identity and a documented environment API for Build execution. It does not start a model agent. Per-agent charges are unavailable here.
+
+Copy [native.json](native.json) or [expo.json](expo.json) **outside the skill**. Supply the exact identifiers for your project. Both platforms must share the app ID. Never point native projects at a legacy JavaScript client. An optional Expo `android.channelScript` may name a reviewed `scripts/*.mjs` wrapper implementing `google-play build`, `versions` and `start`. Optional `android.tasks` are Gradle module test tasks. Only pass trusted values as separate arguments. Do not source project files into a shell.
+
+## Commands
+
+From the verified skill directory, substitute the actual absolute path, independent repository name and full SHA values. Every operation prints JSON lines. Keep run metadata private.
+
+```sh
+cli=scripts/mobile.mjs
+profile=/trusted/project/.agents/grok-mobile.json
+repo=example-org/orbit
+node "$cli" setup
+node "$cli" doctor "$profile" "$repo"
+node "$cli" login
+node "$cli" doctor "$profile" "$repo"
+node "$cli" plan "$profile" "$repo" "$app_sha" ios tests view "$skill_sha"
+node "$cli" start "$profile" "$repo" "$app_sha" ios tests view "$skill_sha" --approved
+node "$cli" status "$id"
+node "$cli" watch "$id"
+node "$cli" resume "$id"
+node "$cli" artifacts "$id"
+```
+
+Skip login when already authenticated. The login command starts a short-lived loopback redirect to the SDK provider and requests a two-hour key. Verify the account in that browser. Do not share callback links. Private state lives under `~/.local/state/grok-mobile-testing`. The default SDK store is `auth.json` there. For an already provisioned temporary SDK file, set `MOBILE_SDK_STORE` outside the project when invoking the other commands. Remove only your temporary credential file after use. Local deletion does not revoke a server key.
+
+Use `android` for the second platform. `test` requires `batch`. `update` uses the same arguments as start and creates a separate run for the new published main SHA. `resume` rechecks the existing Build by ID. Do not claim it reboots a sleeping VM. The first JSON line with a run ID may precede a transport failure. Inspect the exact temporary environment name in the CLI before taking action. Never blindly resubmit.
+
+| Suite | Work |
+| --- | --- |
+| smoke | Debug build, device selection, install digest, launch and optional mirror |
+| tests | Smoke plus native XCTest, connected Android tests or configured JVM tests as applicable |
+| full | Tests plus Expo types, SQLite and Jest or the native-core Python suite when present |
+| jest, sqlite, types | Expo only, batch, project Jest, test:sqlite or platform TypeScript |
+| core, checks | Native only, batch, sibling native-core tests or tools/check_docs.py and tools/check_migration.py |
+
+The Expo runner expects Bun 1.3.7, a frozen lockfile, a dev client with the configured link scheme and committed native projects. It runs the platform resolution test when present. Native projects use Xcode Debug and Gradle Debug directly. Android needs accessible KVM, preaccepted SDK terms, SDK tools, JDK 17, a writable SDK and an x86_64 API 35 image. Missing tools may require a different prepared image. No license input is supplied. A simulator bundle or debug APK does not verify production signing or physical sensors.
+
+## Live review
+
+Use `batch` to skip forwarding. `view` and `refresh` use a temporary Cloudflare Quick Tunnel carrying authenticated SSH over WSS. Only the selected mirror loopback port is permitted. The provider sees connection metadata. Do not use this path where external transport is prohibited. A separate user approval is needed for any expansion of access. No remote shell is offered.
+
+```sh
+node "$cli" preview "$id"
+# In another trusted shell, use the pairing code shown in your new tab.
+node "$cli" pair "$id" "$code"
+```
+
+Wait for previewAvailable. Open only the printed loopback URL in the intended browser. Pair the code from that tab within two minutes, then reload. The HTTP-only cookie stays in that browser. Check an actual moving frame and app state before and after each input. Do not use a web build or static screen as evidence. The SSH tunnel expires after at most 15 minutes. A lost tunnel may require a fresh run. For Expo `refresh`, choose a trusted TSX marker file containing exactly one title expression `{title}`. The isolated worker adds a short label after 100 seconds and restores it 60 seconds later. Confirm it appears and disappears with preserved UI state on the same Metro process. A file edit alone proves no visible refresh.
+
+## Cleanup and evidence
+
+```sh
+node "$cli" stop "$id" --remove-environment
+node "$cli" sweep
+```
+
+Stop without the flag closes the local preview only. With the flag the CLI removes the run-specific personal environment after owner, repository, name and install hash checks. Use it after recording the final build state. Deletion does not prove immediate machine termination. The worker has a 25-minute admission window and a 75-minute deadline from submission. Provider timeouts may be shorter. Sweep removes expired local relay secrets, including those left after a crash. A Build snapshot cannot preserve running services. Check for leftovers if interrupted.
+
+Status output and the local result file contain filtered evidence only. No APK, app bundle, raw logs, private source, browser content or credentials are downloaded as artifacts. Inspect failed stages by name and exit code. Missing, skipped, incomplete or conflicting evidence must stay unverified. Use an isolated account without production secrets. The remote app and dependencies execute code as the cloud user and must be trusted. Log filtering and path checks are not a sandbox.

@@ -1,0 +1,10 @@
+{
+  "name": "mobile-check-dependencies",
+  "private": true,
+  "version": "0.1.0",
+  "dependencies": {
+    "serve-sim": "0.1.50",
+    "ssh2": "1.17.0",
+    "ws": "8.23.4"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "repo": "example-org/comet",
+  "kind": "expo",
+  "app": "com.example.comet",
+  "linkScheme": "comet",
+  "marker": null,
+  "ios": {
+    "dir": "ios",
+    "project": "Comet.xcworkspace",
+    "scheme": "Comet"
+  },
+  "android": {
+    "dir": "android",
+    "apk": "app/build/outputs/apk/debug/app-debug.apk",
+    "ndk": "27.1.12297006",
+    "channelScript": null,
+    "tasks": []
+  }
+}

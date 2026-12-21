@@ -1,0 +1,12 @@
+{
+  "name": "grok-mobile-testing",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@cursor/sdk": "1.6.1",
+    "ssh2": "1.17.0",
+    "ws": "8.23.4"
+  }
+}
