@@ -406,18 +406,32 @@ class Check:
                 stdout=subprocess.DEVNULL if spawn else log,
                 start_new_session=True,
             )
+            self.children.append(proc)
             if spawn:
-                self.children.append(proc)
                 self.emit(step, pid=proc.pid)
                 return proc
             try:
                 rc = proc.wait(
                     timeout=min(timeout, max(1, self.job["deadline"] - time.time()))
                 )
-            except subprocess.TimeoutExpired:
-                terminate(proc)
-                self.emit(step, "timeout", 124, time.monotonic() - t)
-                raise Blocked("timeout")
+            except BaseException as exc:
+                # The worker alarm and SIGTERM raise Blocked inside wait(). Kill
+                # the isolated group before reaping its leader, even if descendants
+                # ignore TERM. A reaped leader's process ID may have been reused.
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                self.children.remove(proc)
+                if isinstance(exc, subprocess.TimeoutExpired) or (
+                    isinstance(exc, Blocked) and str(exc) == "timeout"
+                ):
+                    self.emit(step, "timeout", 124, time.monotonic() - t)
+                    raise Blocked("timeout") from exc
+                raise
+            self.children.remove(proc)
             if not quiet or rc:
                 self.emit(step, "ok" if not rc else "failed", rc, time.monotonic() - t)
             if rc != 0 and not capture:
