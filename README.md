@@ -8,7 +8,7 @@ A repository-local skill for Debug validation of Expo React Native and Swift/Kot
 
 Review a specific full commit. Install only [skills/grok-mobile-testing](skills/grok-mobile-testing) at that commit under your project's `.agents/skills/` directory with your skill installer. Do not overwrite existing skills. Keep your project profile separate. Verify file contents after download and restart your client to refresh discovery.
 
-See the [runbook](skills/grok-mobile-testing/references/runbook.md) for prerequisites, commands, testing, browser pairing, safety limits and cleanup. Start with a batch check. Only enable the external tunnel where permitted. This project is independent of the platform vendors.
+See the [runbook](skills/grok-mobile-testing/references/runbook.md) for prerequisites, commands, testing, browser pairing, safety limits and cleanup. Start with a batch check on remote main, an open same-repository pull request (`--pr`) or a published non-default branch (`--branch`). Review the exact commit before running it. Local changes are never sent. Only enable the external tunnel where permitted. This project is independent of the platform vendors.
 
 ## Local checks for contributors
 

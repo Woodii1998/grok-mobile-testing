@@ -19,6 +19,7 @@ import {
 } from './policy.mjs'
 import { kit, root, secure, dependencies, local, load, setup, save, read } from './runtime.mjs'
 import { ticket, serve } from './preview.mjs'
+import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
 
 const output = (x) => console.log(JSON.stringify(x))
 const project = 'Woodii1998/grok-mobile-testing'
@@ -226,12 +227,19 @@ function newJob(p, ref, os, suite, preview) {
   }
   return { dir, job }
 }
+function source(p, target) {
+  return resolveSource(p.repo, target, (route, fields) => {
+    const url = 'repos/' + p.repo + (route ? '/' + route : '')
+    return JSON.parse(local('gh', ['api', url, '--jq', fields]))
+  })
+}
 export function checkSource(p) {
-  const value = JSON.parse(
-    local('gh', ['api', 'repos/' + p.repo + '/commits/main', '--jq', '{sha:.sha}']),
-  )
-  check(sha.test(value.sha), 'unknown_head')
-  return value.sha
+  return source(p).sha
+}
+function pinned(p, target, ref) {
+  const current = source(p, target)
+  check(current.sha === ref, target ? 'branch_changed' : 'main_changed')
+  return current.target
 }
 export function sdkInput(value, job) {
   const { repo, sha: commit, answer, digest, until } = value
@@ -265,12 +273,12 @@ function takeInput(file, job) {
   fs.unlinkSync(file)
   return data
 }
-async function launch(p, ref, os, suite, mode, version, input) {
+async function launch(p, ref, os, suite, mode, version, { input, target }) {
   const release = JSON.parse(
     local('gh', ['api', 'repos/' + project + '/commits/' + version, '--jq', '{sha:.sha}']),
   )
   check(release.sha === version, 'unpublished_version')
-  check(checkSource(p) === ref, 'main_changed')
+  target = pinned(p, target, ref)
   const info = inspectCLI(p.repo)
   check(info.envs.length > 0, 'no_existing_authorization')
   const s = await session()
@@ -296,9 +304,10 @@ async function launch(p, ref, os, suite, mode, version, input) {
     owner: s.owner,
     installHash: sha256(install),
     usedBefore: s.used,
+    target,
   }
   await submitEnvironment(s, dir, record, config)
-  output({ run: job.id, phase: 'submitted', expires: job.deadline })
+  output({ run: job.id, phase: 'submitted', expires: job.deadline, target })
 }
 export async function submitEnvironment(s, dir, record, config) {
   // Persist recovery data before the only POST. A lost reply does not cancel the remote job.
@@ -387,7 +396,16 @@ export function parsePage(text, id) {
 export async function triggerOnce(api, dir, state) {
   const base = '/' + state.env + '/builds'
   const current = await api(base + '?limit=10')
-  check(Array.isArray(current.items) && !current.items.length, 'build_already_exists')
+  check(!state.build, 'build_already_exists')
+  if (state.target) {
+    const { preparing } = selectBuild(current, state, false)
+    check(!preparing, 'environment_preparing')
+  } else
+    check(
+      Array.isArray(current.items) && !current.items.length && !current.nextCursor,
+      'build_already_exists',
+    )
+  const request = draftRequest(state)
   check(
     Date.now() / 1000 < state.job.admitUntil && !fs.existsSync(path.join(dir, 'stop')),
     'job_closed',
@@ -398,7 +416,7 @@ export async function triggerOnce(api, dir, state) {
   } catch {
     check(false, 'request_already_attempted')
   }
-  const b = await api(base, { draft: true })
+  const b = await api(base, request)
   check(b.environmentId === state.env && /^bld-[\w-]{8,80}$/.test(b.id), 'unconfirmed_build')
   state.build = b.id
   save(dir, 'state', state)
@@ -462,16 +480,15 @@ export async function status(s, dir, state) {
   await owned(s, dir, state)
   const base = '/' + state.env + '/builds'
   const id = state.job.id
-  const builds = (await s.api(base + '?limit=10')).items
+  const page = await s.api(base + '?limit=10')
   const requested = !!state.build || fs.existsSync(path.join(dir, 'trigger'))
-  check(Array.isArray(builds), 'invalid_build_list')
-  if (!builds.length) {
+  const { build: b, preparing } = selectBuild(page, state, requested)
+  if (!b) {
     if (fs.existsSync(path.join(dir, 'stop'))) return { run: id, phase: 'stopped' }
     if (Date.now() / 1000 >= state.job.admitUntil) return { run: id, phase: 'admission_closed' }
+    if (preparing && !requested) return { run: id, phase: 'preparing_environment' }
     return { run: id, phase: requested ? 'waiting' : 'needs_trigger' }
   }
-  check(builds.length === 1, 'multiple_builds')
-  const b = builds[0]
   check(
     b.environmentId === state.env &&
       (state.build
@@ -482,7 +499,13 @@ export async function status(s, dir, state) {
     'unrecognized_build',
   )
   check(/^bld-[\w-]{8,80}$/.test(b.id) && /^[A-Z_]{2,40}$/.test(b.status), 'bad_build')
-  const refs = b.repoCommits || []
+  const closed =
+    Date.now() / 1000 >= state.job.deadline ||
+    fs.existsSync(path.join(dir, 'stop')) ||
+    terminal(b.status)
+  if (closed) cleanup(dir)
+  const refs = b.repoCommits ?? []
+  check(Array.isArray(refs), 'invalid_build_commits')
   if (refs.length)
     check(
       refs.length === 1 &&
@@ -490,11 +513,6 @@ export async function status(s, dir, state) {
         refs[0].commitSha === state.job.sha,
       'build_sha_mismatch',
     )
-  const closed =
-    Date.now() / 1000 >= state.job.deadline ||
-    fs.existsSync(path.join(dir, 'stop')) ||
-    ['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED'].includes(b.status)
-  if (closed) cleanup(dir)
   const result = {
     run: id,
     version: state.version,
@@ -503,10 +521,13 @@ export async function status(s, dir, state) {
     build: b.id,
     sha: state.job.sha,
     sourceConfirmed: !!refs.length,
+    ...(state.target
+      ? { target: state.target, requestedRefConfirmed: b.requestedRefs?.length === 1 }
+      : {}),
     events: [],
   }
   let cursor = ''
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; b.status !== 'SKIPPED' && i < 12; i++) {
     const page = await s.api(
       base + '/' + b.id + '/logs' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
     )
@@ -573,13 +594,14 @@ async function main([op, ...args]) {
   if (op === 'setup') return output(setup())
   if (op === 'login') return login()
   if (['doctor', 'plan', 'start', 'test', 'update'].includes(op)) {
-    const [file, repo, ref, os, suite, mode, version, flag] = args
+    const [file, repo, ref, os, suite, mode, version] = args
     const p = profile(read(path.resolve(file)), repo)
     if (op === 'doctor') {
+      const { target } = options(args.slice(2), false)
       const { usage: u, envs } = inspectCLI(p.repo)
       const report = {
         repo: p.repo,
-        sha: checkSource(p),
+        ...source(p, target),
         envs,
         plan: u.plan === 'Ultra' ? 'Ultra' : 'other',
         payAsYouGoOff: u.payAsYouGo?.mode === 'disabled',
@@ -598,8 +620,11 @@ async function main([op, ...args]) {
     }
     check(sha.test(ref) && sha.test(version), 'full_sha_required')
     validatePlan(p, ref, os, suite, mode)
-    if (op === 'plan')
+    const opts = options(args.slice(7), op !== 'plan')
+    if (op === 'plan') {
+      const target = opts.target && pinned(p, opts.target, ref)
       return output({
+        target,
         repo: p.repo,
         sha: ref,
         version,
@@ -609,13 +634,9 @@ async function main([op, ...args]) {
         kind: p.kind,
         configDigest: sha256(JSON.stringify(p)),
       })
-    check(
-      flag === '--approved' &&
-        (args.length === 8 || (args.length === 10 && args[8] === '--sdk-input' && args[9])),
-      'explicit_approval_required',
-    )
+    }
     check(op !== 'test' || mode === 'batch')
-    return launch(p, ref, os, suite, mode, version, args[9])
+    return launch(p, ref, os, suite, mode, version, opts)
   }
   const [id, code] = args
   check(runId.test(id), 'invalid_run')
@@ -626,9 +647,9 @@ async function main([op, ...args]) {
   if (op === 'trigger') {
     check(uuid.test(state.env), 'resume_before_trigger')
     check(args.length === 2 && code === '--approved', 'explicit_approval_required')
-    check(checkSource(state.job.profile) === state.job.sha, 'main_changed')
     const s = await session()
     await owned(s, dir, state)
+    pinned(state.job.profile, state.target, state.job.sha)
     return output(await triggerOnce(s.api, dir, state))
   }
   if (op === 'artifacts') return output(read(path.join(dir, 'result.json'), 200000))
@@ -667,7 +688,7 @@ async function main([op, ...args]) {
       op !== 'watch' ||
       ['needs_trigger', 'stopped', 'admission_closed'].includes(r.phase) ||
       r.previewAvailable ||
-      ['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED'].includes(r.phase)
+      terminal(r.phase)
     )
       return
     await wait(15000)
