@@ -25,18 +25,26 @@ const project = 'Woodii1998/grok-mobile-testing'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const authFile = () => process.env.MOBILE_SDK_STORE || path.join(root, 'auth.json')
 
+function personalEnvironments(repo) {
+  const { personalEnvironments } = JSON.parse(
+    local('grok', ['env', 'get', 'https://github.com/' + repo]),
+  )
+  check(Array.isArray(personalEnvironments), 'invalid_environment_list')
+  return personalEnvironments
+}
+function matchesRepo(e, repo) {
+  return (
+    e?.scope === 'PERSONAL' &&
+    typeof e.publicId === 'string' &&
+    uuid.test(e.publicId) &&
+    Array.isArray(e.repos) &&
+    e.repos.length === 1 &&
+    github(e.repos[0]) === repo
+  )
+}
 export function inspectCLI(repo) {
   const usage = JSON.parse(local('grok', ['usage', '--json']))
-  const entries = JSON.parse(
-    local('grok', ['env', 'get', 'https://github.com/' + repo]),
-  ).personalEnvironments
-  const usable = entries.filter(
-    (e) =>
-      e.scope === 'PERSONAL' &&
-      uuid.test(e.publicId) &&
-      e.repos?.length === 1 &&
-      github(e.repos[0]) === repo,
-  )
+  const usable = personalEnvironments(repo).filter((e) => matchesRepo(e, repo))
   const envs = usable.map((e) => {
     const c = typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
     return {
@@ -91,7 +99,12 @@ export async function session(launch = true) {
       }
     }
   }
-  return { api, owner, used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null }
+  return {
+    api,
+    owner,
+    environments: personalEnvironments,
+    used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null,
+  }
 }
 async function login() {
   const { Cursor, FileCredentialStore } = dependencies()
@@ -276,32 +289,57 @@ async function launch(p, ref, os, suite, mode, version, input) {
   }
   const config = os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
   const name = 'mobile-check-' + job.id
-  const record = { job, version, name, owner: s.owner, installHash: sha256(install), usedBefore: s.used }
-  save(dir, 'state', record)
-  output({ run: job.id, phase: 'submitting_once' })
-  let env
+  const record = {
+    job,
+    version,
+    name,
+    owner: s.owner,
+    installHash: sha256(install),
+    usedBefore: s.used,
+  }
+  await submitEnvironment(s, dir, record, config)
+  output({ run: job.id, phase: 'submitted', expires: job.deadline })
+}
+export async function submitEnvironment(s, dir, record, config) {
+  // Persist recovery data before the only POST. A lost reply does not cancel the remote job.
   try {
-    env = await s.api('', {
-      owner: 'personal',
-      name,
-      repos: [{ url: 'https://github.com/' + p.repo }],
-      environmentJson: JSON.stringify(config),
-    })
-    check(uuid.test(env.id) && env.name === name, 'create_unconfirmed')
+    save(dir, 'state', record)
   } catch (e) {
     cleanup(dir)
     throw e
   }
-  record.env = env.id
-  save(dir, 'state', record)
-  await owned(s, record)
-  output({ run: job.id, phase: 'submitted', expires: job.deadline })
+  output({ run: record.job.id, phase: 'submitting_once' })
+  let env
+  try {
+    env = await s.api('', {
+      owner: 'personal',
+      name: record.name,
+      repos: [{ url: 'https://github.com/' + record.job.profile.repo }],
+      environmentJson: JSON.stringify(config),
+    })
+  } catch (e) {
+    if (e.safe) throw e
+    check(false, 'create_unconfirmed_use_resume')
+  }
+  check(
+    typeof env?.id === 'string' && uuid.test(env.id) && env.name === record.name,
+    'create_unconfirmed_use_resume',
+  )
+  await owned(s, dir, record, env.id)
 }
-async function owned(s, state) {
-  check(s.owner === state.owner && uuid.test(state.env), 'wrong_owner_or_unconfirmed')
-  const e = await s.api('/' + state.env)
+async function owned(s, dir, state, id = state.env) {
+  check(s.owner === state.owner && state.name === 'mobile-check-' + state.job.id, 'wrong_owner_or_run')
+  if (id === undefined) {
+    const repo = state.job.profile.repo
+    const matches = s.environments(repo).filter((e) => e?.name === state.name)
+    check(matches.length > 0, 'environment_not_visible')
+    check(matches.length === 1 && matchesRepo(matches[0], repo), 'environment_not_unique_or_mismatched')
+    id = matches[0].publicId
+  }
+  check(typeof id === 'string' && uuid.test(id), 'invalid_environment_id')
+  const e = await s.api('/' + id)
   authorize(e, state.job.profile.repo)
-  check(e.id === state.env && e.name === 'mobile-check-' + state.job.id, 'wrong_environment')
+  check(e.id === id && e.name === state.name, 'wrong_environment')
   const c = typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
   check(
     c &&
@@ -312,6 +350,20 @@ async function owned(s, state) {
       (state.job.os === 'ios' ? c.platform === 'macos' : c.virtualization === 'nested'),
     'environment_changed',
   )
+  // Never replace an existing binding or persist an unverified candidate.
+  if (state.env === undefined) {
+    const bound = save(dir, 'state', (current) => {
+      check(
+        current.job.id === state.job.id &&
+          current.owner === state.owner &&
+          current.installHash === state.installHash &&
+          (current.env === undefined || current.env === id),
+        'environment_binding_changed',
+      )
+      return { ...current, env: id }
+    })
+    Object.assign(state, bound)
+  }
 }
 export function parsePage(text, id) {
   const events = []
@@ -336,7 +388,10 @@ export async function triggerOnce(api, dir, state) {
   const base = '/' + state.env + '/builds'
   const current = await api(base + '?limit=10')
   check(Array.isArray(current.items) && !current.items.length, 'build_already_exists')
-  check(Date.now() / 1000 < state.job.admitUntil && !fs.existsSync(path.join(dir, 'stop')), 'job_closed')
+  check(
+    Date.now() / 1000 < state.job.admitUntil && !fs.existsSync(path.join(dir, 'stop')),
+    'job_closed',
+  )
   const lock = path.join(dir, 'trigger')
   try {
     fs.writeFileSync(lock, 'requested', { flag: 'wx', mode: 0o600 })
@@ -349,13 +404,72 @@ export async function triggerOnce(api, dir, state) {
   save(dir, 'state', state)
   return { run: state.job.id, build: b.id, phase: 'requested' }
 }
-async function status(s, dir, state) {
-  await owned(s, state)
+// A resumed job may return only part of its log. Do not infer passed tests from a green Build.
+function hasEvidence(job, events) {
+  const steps = new Map()
+  for (const e of events) {
+    if (e.rc !== 0 || e.code !== 'ok' || e.failures || e.errors || (e.sha && e.sha !== job.sha))
+      return false
+    steps.set(e.step, e)
+  }
+  const { profile, suite, os } = job
+  const expo = profile.kind === 'expo'
+  const needs = (...names) => names.every((name) => steps.has(name))
+  const tested = (name) => {
+    const report = steps.get(name)
+    return report?.tests > (report?.skipped ?? 0)
+  }
+  if (steps.get('source')?.sha !== job.sha) return false
+  if (
+    ['checks', 'regression'].includes(suite) &&
+    (!needs('check_docs') || (!expo && !needs('check_migration')))
+  )
+    return false
+  const all = suite === 'regression' || suite === 'full'
+  if (expo) {
+    if ((all || suite === 'types') && !needs('types_base', 'types')) return false
+    if ((all || suite === 'sqlite') && !needs('sqlite')) return false
+    if ((all || suite === 'jest') && (!needs('jest') || !tested('jest_report'))) return false
+  } else if (all || suite === 'core') {
+    const optional = suite === 'full' && needs('native_core_absent') && !needs('native_core')
+    if (!optional && (!needs('native_core') || !tested('native_core_summary'))) return false
+  }
+  if (!['smoke', 'tests', 'full'].includes(suite)) return true
+  const digest = steps.get('package')?.digest
+  if (
+    !digest ||
+    steps.get('installed')?.digest !== digest ||
+    !steps.get('device')?.device ||
+    !steps.get('app')?.pid ||
+    !needs('build', 'install', 'launch')
+  )
+    return false
+  if (
+    expo &&
+    ((!needs('platform') && !needs('platform_test_absent')) ||
+      steps.get('metro_source')?.sha !== job.sha ||
+      !steps.get('metro')?.pid ||
+      steps.get('metro_source').pid !== steps.get('metro').pid)
+  )
+    return false
+  if (suite === 'smoke') return true
+  if (os === 'android')
+    return needs(profile.android.channelScript ? 'jvm' : 'android_tests') && tested('junit')
+  return expo || (needs('xctest') && tested('test_totals'))
+}
+
+export async function status(s, dir, state) {
+  await owned(s, dir, state)
   const base = '/' + state.env + '/builds'
   const id = state.job.id
   const builds = (await s.api(base + '?limit=10')).items
-  const requested = fs.existsSync(path.join(dir, 'trigger'))
-  if (!builds.length) return { run: id, phase: requested ? 'waiting' : 'needs_trigger' }
+  const requested = !!state.build || fs.existsSync(path.join(dir, 'trigger'))
+  check(Array.isArray(builds), 'invalid_build_list')
+  if (!builds.length) {
+    if (fs.existsSync(path.join(dir, 'stop'))) return { run: id, phase: 'stopped' }
+    if (Date.now() / 1000 >= state.job.admitUntil) return { run: id, phase: 'admission_closed' }
+    return { run: id, phase: requested ? 'waiting' : 'needs_trigger' }
+  }
   check(builds.length === 1, 'multiple_builds')
   const b = builds[0]
   check(
@@ -402,13 +516,13 @@ async function status(s, dir, state) {
     if (page.complete || !page.text || !page.nextCursor || cursor === page.nextCursor) break
     cursor = page.nextCursor
   }
-  const proof = result.events.some((x) => x.step === 'source' && x.sha === state.job.sha && x.rc === 0)
+  const proof = result.sourceConfirmed && hasEvidence(state.job, result.events)
+  // Older workers reported only testsRun, which also counts skipped methods.
+  const incompleteCore = result.events.some(
+    (e) => (e.step === 'native_core_summary' && e.skipped !== 0) || e.step.startsWith('skip_'),
+  )
   result.verified =
-    result.sourceConfirmed &&
-    proof &&
-    b.status === 'SUCCEEDED' &&
-    result.events.at(-1)?.step === 'complete' &&
-    result.events.every((x) => x.rc === 0 && x.code === 'ok')
+    proof && !incompleteCore && b.status === 'SUCCEEDED' && result.events.at(-1)?.step === 'complete'
   result.previewAvailable = false
   if (
     !closed &&
@@ -510,10 +624,11 @@ async function main([op, ...args]) {
   check(state.job.id === id, 'state_mismatch')
   if (Date.now() / 1000 >= state.job.deadline) cleanup(dir)
   if (op === 'trigger') {
+    check(uuid.test(state.env), 'resume_before_trigger')
     check(args.length === 2 && code === '--approved', 'explicit_approval_required')
     check(checkSource(state.job.profile) === state.job.sha, 'main_changed')
     const s = await session()
-    await owned(s, state)
+    await owned(s, dir, state)
     return output(await triggerOnce(s.api, dir, state))
   }
   if (op === 'artifacts') return output(read(path.join(dir, 'result.json'), 200000))
@@ -537,7 +652,7 @@ async function main([op, ...args]) {
     cleanup(dir)
     if (code === '--remove-environment') {
       const s = await session(false)
-      await owned(s, state)
+      await owned(s, dir, state)
       local('grok', ['env', 'delete', state.env, '--yes'])
       return output({ local: 'stopped', environment: 'removed', vmTermination: 'unconfirmed' })
     }
@@ -550,7 +665,7 @@ async function main([op, ...args]) {
     output(r)
     if (
       op !== 'watch' ||
-      r.phase === 'needs_trigger' ||
+      ['needs_trigger', 'stopped', 'admission_closed'].includes(r.phase) ||
       r.previewAvailable ||
       ['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED'].includes(r.phase)
     )

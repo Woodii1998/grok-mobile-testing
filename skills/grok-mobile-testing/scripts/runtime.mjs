@@ -82,8 +82,20 @@ export function dependencies() {
 }
 export function save(dir, name, value) {
   const p = path.join(dir, name)
-  fs.writeFileSync(p + '.new', JSON.stringify(value), { flag: 'wx', mode: 0o600 })
-  fs.renameSync(p + '.new', p)
+  const pending = p + '.new'
+  const fd = fs.openSync(pending, 'wx', 0o600)
+  try {
+    // Read-modify-write under the same exclusive slot used by every writer.
+    const next = typeof value === 'function' ? value(read(p)) : value
+    fs.writeFileSync(fd, JSON.stringify(next))
+    fs.renameSync(pending, p)
+    return next
+  } catch (e) {
+    fs.unlinkSync(pending)
+    throw e
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 export function read(file, limit = 16384) {
   const st = fs.lstatSync(file)

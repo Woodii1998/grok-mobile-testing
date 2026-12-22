@@ -278,6 +278,42 @@ def junit(paths, failed=None):
     return totals
 
 
+CORE_TOTALS = ("tests", "errors", "failures", "skipped")
+CORE_SKIPS = ("skip_input_unset", "skip_data_unavailable", "skip_other")
+
+
+def core_report(result):
+    # unittest counts skipped methods in testsRun. Never publish names or reason strings.
+    report = {
+        "tests": result.testsRun,
+        "errors": len(result.errors),
+        "failures": len(result.failures) + len(result.unexpectedSuccesses),
+        "skipped": len(result.skipped),
+    }
+    report.update(dict.fromkeys(CORE_SKIPS, 0))
+    for _, reason in result.skipped:
+        text = str(reason).lower()
+        if "not set" in text or "unset" in text:
+            report["skip_input_unset"] += 1
+        elif "not materialized" in text or "unavailable" in text:
+            report["skip_data_unavailable"] += 1
+        else:
+            report["skip_other"] += 1
+    return report
+
+
+def run_core_tests(folder):
+    import unittest
+
+    # Preserve the project imports available to python -m unittest discover.
+    sys.path.insert(0, str(Path.cwd()))
+    suite = unittest.defaultTestLoader.discover(folder, pattern="test_*.py")
+    result = unittest.TextTestRunner().run(suite)
+    with (HERE / "core-summary.json").open("x") as file:
+        json.dump(core_report(result), file)
+    return 0 if result.wasSuccessful() else 1
+
+
 def terminate(proc):
     if proc.poll() is None:
         try:
@@ -468,12 +504,11 @@ class Check:
                     if value in message:
                         self.emit("hint_" + key, "failed", rc)
             require(rc == 0)
-            if step in ("jest", "native_core", "xctest"):
+            if step in ("jest", "xctest"):
                 log.seek(max(0, log.tell() - 100000))
                 output = log.read().decode("utf8", "replace")
                 pattern = {
                     "jest": r"Tests:\s+[^\n]*?([0-9]+) total",
-                    "native_core": r"Ran ([0-9]+) tests? in",
                     "xctest": r"Executed ([0-9]+) tests?,? with",
                 }[step]
                 counts = re.findall(pattern, output)
@@ -613,23 +648,59 @@ class Check:
         else:
             self.project_tests()
 
+    def core_tests(self, core):
+        path = HERE / "core-summary.json"
+        try:
+            self.run(
+                "native_core",
+                sys.executable,
+                "-I",
+                "-B",
+                str(HERE / "cloud.py"),
+                "--native-core",
+                str(core),
+            )
+        finally:
+            # Keep partial totals on test failures without masking a nonzero exit.
+            try:
+                require(
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.stat().st_size < 1024
+                )
+                report = json.loads(path.read_bytes())
+                require(
+                    isinstance(report, dict)
+                    and set(report) == set(CORE_TOTALS + CORE_SKIPS)
+                )
+                require(
+                    all(type(n) is int and 0 <= n < 10000000 for n in report.values())
+                )
+                require(sum(report[k] for k in CORE_SKIPS) == report["skipped"])
+            except (Blocked, ValueError, OSError, RecursionError):
+                report = None
+                self.emit("summary_unavailable")
+            if report is not None:
+                self.emit("native_core_summary", **{k: report[k] for k in CORE_TOTALS})
+                for key in CORE_SKIPS:
+                    if report[key]:
+                        self.emit(key, skipped=report[key])
+        require(
+            report
+            and report["tests"] > 0
+            and not report["errors"]
+            and not report["failures"]
+        )
+
     def project_tests(self):
         if self.suite in ("core", "full") and not self.expo:
             core = inside(
                 self.root, str(Path(self.profile["ios"]["dir"]).parent / "native-core")
             )
             if self.suite == "core" or core.is_dir():
-                self.run(
-                    "native_core",
-                    "python3",
-                    "-m",
-                    "unittest",
-                    "discover",
-                    "-s",
-                    str(core),
-                    "-p",
-                    "test_*.py",
-                )
+                self.core_tests(core)
+            else:
+                self.emit("native_core_absent")
         if self.suite == "checks" and self.expo:
             self.run("check_docs", "bun", "run", "docs:check")
         if self.suite == "checks" and not self.expo:
@@ -714,6 +785,8 @@ class Check:
                         "--runInBand",
                         "--ci",
                     )
+                else:
+                    self.emit("platform_test_absent")
 
     def provision(self, packages, answer):
         approved_inputs(answer, self.job)
@@ -1404,7 +1477,11 @@ class Check:
 
 
 def main():
-    if sys.argv[1:] != ["--cloud"] or not HERE.name.startswith("mobile-check-"):
+    if not HERE.name.startswith("mobile-check-"):
+        return 2
+    if len(sys.argv) == 3 and sys.argv[1] == "--native-core":
+        return run_core_tests(sys.argv[2])
+    if sys.argv[1:] != ["--cloud"]:
         return 2
     request = json.load(sys.stdin)
     run = Check(request)

@@ -170,3 +170,131 @@ class WorkerTests(unittest.TestCase):
                         (reports / "TEST-app.xml").write_text(xml)
                     with self.assertRaises(worker.Blocked):
                         check.gradle_tests("jvm", "example")
+
+    def test_core_counts_skips_without_exposing_private_reasons(self):
+        class Sample(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            def test_unset(self):
+                self.skipTest("EXAMPLE_INPUT not set in private directory")
+
+            def test_data(self):
+                self.skipTest("private assets not materialized")
+
+            def test_other(self):
+                self.skipTest("private details")
+
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sample)
+        result = unittest.TestResult()
+        suite.run(result)
+        report = worker.core_report(result)
+        self.assertEqual(
+            report,
+            {
+                "tests": 4,
+                "skipped": 3,
+                "errors": 0,
+                "failures": 0,
+                "skip_input_unset": 1,
+                "skip_data_unavailable": 1,
+                "skip_other": 1,
+            },
+        )
+        self.assertNotIn("private", str(report))
+
+    def test_core_preserves_filtered_totals_on_failure(self):
+        import json
+
+        report = {
+            "tests": 3,
+            "skipped": 1,
+            "failures": 1,
+            "errors": 0,
+            "skip_input_unset": 1,
+            "skip_data_unavailable": 0,
+            "skip_other": 0,
+        }
+        with TemporaryDirectory() as d, patch.object(worker, "HERE", Path(d)):
+            check = worker.Check(
+                {"profile": {"kind": "native"}, "os": "ios", "suite": "core"}
+            )
+            (Path(d) / "core-summary.json").write_text(json.dumps(report))
+            with (
+                patch.object(check, "run", side_effect=worker.Blocked("timeout")),
+                patch.object(check, "emit") as emit,
+            ):
+                with self.assertRaisesRegex(worker.Blocked, "timeout"):
+                    check.core_tests(Path(d))
+                emit.assert_any_call(
+                    "native_core_summary", tests=3, skipped=1, failures=1, errors=0
+                )
+                emit.assert_any_call("skip_input_unset", skipped=1)
+
+    def test_core_rejects_missing_zero_or_untrusted_totals(self):
+        import json
+
+        good = {
+            "tests": 2,
+            "skipped": 0,
+            "failures": 0,
+            "errors": 0,
+            "skip_input_unset": 0,
+            "skip_data_unavailable": 0,
+            "skip_other": 0,
+        }
+        with TemporaryDirectory() as d, patch.object(worker, "HERE", Path(d)):
+            check = worker.Check(
+                {"profile": {"kind": "native"}, "os": "ios", "suite": "core"}
+            )
+            path = Path(d) / "core-summary.json"
+            with patch.object(check, "run"), patch.object(check, "emit") as emit:
+                for invalid in [
+                    None,
+                    {},
+                    dict(good, tests=0),
+                    dict(good, skipped=1),
+                    dict(good, skip_other="private"),
+                    dict(good, extra="private"),
+                ]:
+                    if invalid is not None:
+                        path.write_text(json.dumps(invalid))
+                    with self.assertRaises(worker.Blocked):
+                        check.core_tests(Path(d))
+                self.assertNotIn("private", str(emit.call_args_list))
+                path.write_text(json.dumps(good))
+                check.core_tests(Path(d))
+                emit.assert_called_with(
+                    "native_core_summary", tests=2, skipped=0, failures=0, errors=0
+                )
+
+    def test_core_discovery_reports_a_real_skip_and_exit_status(self):
+        import contextlib
+        import io
+        import json
+        import sys
+
+        with TemporaryDirectory() as d, patch.object(worker, "HERE", Path(d)):
+            core = Path(d) / "core"
+            core.mkdir()
+            (core / "test_example_suite.py").write_text(
+                "import unittest\n"
+                "class Example(unittest.TestCase):\n"
+                "    def test_ok(self): pass\n"
+                "    def test_missing(self): self.skipTest('private input not set')\n"
+                "    def test_failure(self): self.fail('private failure')\n"
+            )
+            with (
+                patch.object(sys, "path", sys.path.copy()),
+                patch.dict(sys.modules),
+                patch.object(unittest, "defaultTestLoader", unittest.TestLoader()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(worker.run_core_tests(str(core)), 1)
+            raw = (Path(d) / "core-summary.json").read_text()
+            self.assertNotIn("private", raw)
+            summary = json.loads(raw)
+            self.assertEqual(summary["tests"], 3)
+            self.assertEqual(summary["failures"], 1)
+            self.assertEqual(summary["skipped"], 1)
+            self.assertEqual(summary["skip_input_unset"], 1)
