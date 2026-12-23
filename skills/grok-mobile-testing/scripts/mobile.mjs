@@ -103,9 +103,22 @@ export async function session(launch = true) {
   return {
     api,
     owner,
+    keyFormat: c.apiKey.startsWith('grok_') ? 'fine_grained' : 'other',
     environments: personalEnvironments,
     used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null,
   }
+}
+// Identity and key format alone cannot establish access to the Build API.
+export async function verifyEnvironmentRead(api, repo, id) {
+  check(typeof id === 'string' && uuid.test(id), 'invalid_environment_id')
+  const env = await api('/' + id)
+  authorize(env, repo)
+  check(env.id === id, 'environment_mismatch')
+  const page = await api('/' + id + '/builds?limit=1')
+  check(
+    Array.isArray(page?.items) && page.items.every((b) => b?.environmentId === id),
+    'invalid_build_list',
+  )
 }
 async function login() {
   const { Cursor, FileCredentialStore } = dependencies()
@@ -282,9 +295,7 @@ async function launch(p, ref, os, suite, mode, version, { input, target }) {
   const info = inspectCLI(p.repo)
   check(info.envs.length > 0, 'no_existing_authorization')
   const s = await session()
-  const original = await s.api('/' + info.envs[0].id)
-  authorize(original, p.repo)
-  check(original.id === info.envs[0].id, 'environment_mismatch')
+  await verifyEnvironmentRead(s.api, p.repo, info.envs[0].id)
   const { dir, job } = newJob(p, ref, os, suite, mode)
   let install
   try {
@@ -607,15 +618,20 @@ async function main([op, ...args]) {
         payAsYouGoOff: u.payAsYouGo?.mode === 'disabled',
         usedPercent: u.usedPercent,
         sdk: false,
+        environmentRead: false,
       }
       try {
-        await session()
+        const s = await session()
         report.sdk = true
+        report.keyFormat = s.keyFormat
+        check(envs.length > 0, 'no_existing_authorization')
+        await verifyEnvironmentRead(s.api, p.repo, envs[0].id)
+        report.environmentRead = true
       } catch (e) {
         report.block = e.safe || 'sdk_check_failed'
       }
       output(report)
-      if (!report.sdk || !envs.length) process.exitCode = 2
+      if (!report.environmentRead) process.exitCode = 2
       return
     }
     check(sha.test(ref) && sha.test(version), 'full_sha_required')

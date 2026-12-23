@@ -28,6 +28,10 @@ node "$cli" resume "$id"
 node "$cli" artifacts "$id"
 ```
 
+The SDK login requests a two-hour key in a separate private store. If an email check appears, open the official confirmation in the same browser and finish in the original tab. Never paste a confirmation link into chat or logs. CLI login alone does not establish SDK access.
+
+Require a zero exit from `doctor` and both `sdk: true` and `environmentRead: true`. The latter verifies the selected personal environment and reads its Build list without creating anything. `keyFormat` is a format hint only. A successful read cannot prove write access or log access. A 401 or 403 warrants checking the account and existing permissions before any submission. Do not broaden permissions automatically.
+
 With no selector, the source is remote `main`. Plain `plan` validates arguments offline. Use this mode only when main is the repository default. A branch or PR plan also reads GitHub. To check an open PR in the same repository, use the reviewed head SHA, not the merge commit. For a named non-default branch, replace `--pr 42` with `--branch feature/preview` throughout.
 
 ```sh
