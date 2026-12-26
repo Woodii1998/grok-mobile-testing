@@ -27,6 +27,21 @@ export function options(args, submit) {
     else if (submit && key === '--sdk-input' && !result.input) {
       result.input = args[++i]
       check(result.input?.startsWith('/'), 'untrusted_input_path')
+    } else if (key === '--workspace' && !result.workspace) {
+      result.workspace = args[++i]
+      check(result.workspace && !result.workspace.startsWith('--'), 'workspace_root_required')
+    } else if (key === '--commit' && !result.commit) {
+      result.commit = args[++i]
+      check(result.commit === 'HEAD' || sha.test(result.commit), 'invalid_local_commit')
+    } else if (key === '--include') {
+      const file = args[++i]
+      check(file && !file.startsWith('--'), 'untracked_file_not_found')
+      ;(result.include ??= []).push(file)
+    } else if (key === '--include-untracked' && !result.untracked) {
+      result.untracked = true
+    } else if (key === '--snapshot' && !result.snapshot) {
+      result.snapshot = args[++i]
+      check(/^[a-f0-9]{64}$/.test(result.snapshot), 'invalid_snapshot')
     } else if (key === '--branch' && !result.target) {
       result.target = { branch: branchName(args[++i]) }
     } else if (key === '--pr' && !result.target) {
@@ -36,6 +51,16 @@ export function options(args, submit) {
     } else check(false, 'unknown_or_duplicate_option')
   }
   check(!submit || result.approved, 'explicit_approval_required')
+  check(
+    result.workspace || !(result.include || result.untracked || result.commit || result.snapshot),
+    'workspace_root_required',
+  )
+  check(
+    !(result.include && result.untracked) &&
+      !(result.commit && (result.include || result.untracked)),
+    'conflicting_workspace_options',
+  )
+  check(!submit || !result.workspace || result.snapshot, 'review_snapshot_first')
   return result
 }
 

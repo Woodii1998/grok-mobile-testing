@@ -22,7 +22,10 @@ const pr = { number: 7, state: 'open', base: repo, repo, branch, sha, defaultBra
 const ref = { ref: 'refs/heads/' + branch, type: 'commit', sha }
 
 test('source flags cannot supply approval or inject a GitHub route', () => {
-  assert.deepEqual(options(['--pr', '7', '--approved'], true), { approved: true, target: { pr: 7 } })
+  assert.deepEqual(options(['--pr', '7', '--approved'], true), {
+    approved: true,
+    target: { pr: 7 },
+  })
   assert.deepEqual(options(['--branch', branch], false), { target: { branch } })
   assert.throws(() => options(['--branch', branch], true), /explicit_approval/)
   for (const args of [
@@ -84,9 +87,15 @@ test('a PR must still be open at an exact commit on the same remote branch', () 
     { sha: 'a'.repeat(40) },
   ])
     assert.throws(() => resolveSource(repo, { pr: 7 }, get({ ...pr, ...change })))
-  assert.throws(() => resolveSource(repo, { pr: 7, branch: 'previous' }, get()), /pr_branch_changed/)
+  assert.throws(
+    () => resolveSource(repo, { pr: 7, branch: 'previous' }, get()),
+    /pr_branch_changed/,
+  )
   for (const change of [{ ref: 'refs/tags/' + branch }, { type: 'tag' }, { sha: 'abcdef' }])
-    assert.throws(() => resolveSource(repo, { branch }, get(pr, { ...ref, ...change })), /unknown_head/)
+    assert.throws(
+      () => resolveSource(repo, { branch }, get(pr, { ...ref, ...change })),
+      /unknown_head/,
+    )
 })
 
 function fixture(t) {
@@ -247,4 +256,25 @@ test('a skipped draft exits without logs or preview secrets', async (t) => {
   assert.equal(result.previewAvailable, false)
   assert.deepEqual(f.logs, [])
   assert.ok(files.every((file) => !fs.existsSync(file)))
+})
+
+test('a remote head alone cannot verify a workspace run', async (t) => {
+  const f = fixture(t)
+  const tree = 'e'.repeat(40)
+  const digest = 'b'.repeat(64)
+  f.items.push(f.draft)
+  f.state.build = f.draft.id
+  f.state.job.workspace = { tree, digest }
+  assert.equal((await f.read()).verified, false)
+  f.events.unshift({ step: 'workspace_tree', sha: tree, digest })
+  const r = await f.read()
+  assert.ok(r.verified && r.workspaceConfirmed && r.baseConfirmed)
+  f.events[0].digest = 'a'.repeat(64)
+  assert.equal((await f.read()).sourceConfirmed, false)
+  f.events[0].digest = digest
+  f.events[0].sha = sha
+  assert.equal((await f.read()).verified, false)
+  f.events[0].sha = tree
+  f.events.unshift(f.events[0])
+  assert.equal((await f.read()).verified, false)
 })

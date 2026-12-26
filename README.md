@@ -8,7 +8,7 @@ A repository-local skill for Debug validation of Expo React Native and Swift/Kot
 
 Review a specific full commit. Install only [skills/grok-mobile-testing](skills/grok-mobile-testing) at that commit under your project's `.agents/skills/` directory with your skill installer. Do not overwrite existing skills. Keep your project profile separate. Verify file contents after download and restart your client to refresh discovery.
 
-See the [runbook](skills/grok-mobile-testing/references/runbook.md) for prerequisites, commands, testing, browser pairing, safety limits and cleanup. Start with a batch check on remote main, an open same-repository pull request (`--pr`) or a published non-default branch (`--branch`). Review the exact commit before running it. Local changes are never sent. Only enable the external tunnel where permitted. This project is independent of the platform vendors.
+See the [runbook](skills/grok-mobile-testing/references/runbook.md) for prerequisites, commands, testing, browser pairing, safety limits and cleanup. Check remote main, a same-repository pull request (`--pr`) or a published branch (`--branch`). To test local work without pushing it, add `--workspace /path/to/repo`. Choose a local commit with `--commit HEAD` or use current tracked files plus any selected new files. Review the plan and bind the run to its fingerprint. Nonempty changes travel through an authenticated temporary tunnel, including in batch mode. This project is independent of the platform vendors.
 
 ## Local checks for contributors
 
@@ -17,7 +17,7 @@ node --test test/*.test.mjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test
 ```
 
-These offline tests require no cloud credentials or mobile development tools. They cover policy, input validation and evidence handling. They do not verify the remote platforms.
+These offline tests require no cloud credentials or mobile development tools. They cover policy, local snapshots, input validation and evidence handling. Run `node skills/grok-mobile-testing/scripts/mobile.mjs setup` first to include the loopback SSH transfer test with the pinned dependencies. They do not verify the remote platforms.
 
 ## Dependencies
 
