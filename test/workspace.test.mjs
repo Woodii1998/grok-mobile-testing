@@ -137,3 +137,16 @@ test('an unchanged materialized LFS file contributes no bytes and drift fails cl
   write('asset', 'def')
   assert.throws(() => make(), /unsupported_lfs_change/)
 })
+
+test('production sources and credential files cannot enter a snapshot', (t) => {
+  const { dir, git, write, make } = fixture(t)
+  write('auth.json', 'fixture')
+  assert.throws(() => make({ include: ['auth.json'] }), /sensitive_workspace_path/)
+  git('add', 'auth.json')
+  git('commit', '-qm', 'fixture only')
+  const base = git('rev-parse', 'HEAD')
+  fs.unlinkSync(path.join(dir, 'auth.json'))
+  assert.throws(() => snapshot(repo, base, { workspace: dir }), /sensitive_workspace_path/)
+  git('checkout', '-qb', 'factory-data')
+  assert.throws(() => make(), /protected_workspace_branch/)
+})

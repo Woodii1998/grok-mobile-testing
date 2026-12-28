@@ -9,6 +9,7 @@ function branchName(value) {
       /^[\p{L}\p{N}_][\p{L}\p{N}_./+-]{0,199}$/u.test(value) &&
       !value.startsWith('refs/') &&
       value !== 'HEAD' &&
+      value !== 'factory-data' &&
       !/^[0-9a-f]{40}$/i.test(value) &&
       !value.includes('..') &&
       !value.endsWith('.') &&

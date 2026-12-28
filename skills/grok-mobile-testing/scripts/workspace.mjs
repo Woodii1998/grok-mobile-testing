@@ -9,7 +9,7 @@ const maxBytes = 64 * 1024 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const names = (raw) => decoder.decode(raw).split('\0').filter(Boolean)
 const sensitive =
-  /(^|\/)(\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.ssh|\.aws|\.gnupg|id_(rsa|ecdsa|ed25519)|credentials(?:\.json)?|local\.properties|key\.properties|google-services\.json|GoogleService-Info\.plist|.*\.(?:p12|pfx|jks|keystore|pem|key|p8|mobileprovision))($|\/)/i
+  /(^|\/)(\.env(?:\..*)?|\.npmrc|auth\.json|\.grok|\.cursor|\.local|\.netrc|\.pypirc|\.ssh|\.aws|\.gnupg|id_(rsa|ecdsa|ed25519)|credentials(?:\.json)?|local\.properties|key\.properties|google-services\.json|GoogleService-Info\.plist|.*\.(?:p12|pfx|jks|keystore|pem|key|p8|mobileprovision))($|\/)/i
 function safeFile(name) {
   check(!sensitive.test(name), 'sensitive_workspace_path')
   check(!/[\x00-\x1f\\]/.test(name), 'unsupported_workspace_path')
@@ -112,6 +112,7 @@ export function snapshot(repo, base, opts) {
       github(origin.replace(/^(?:ssh:\/\/)?git@github\.com[:/]/i, '')) === repo,
     'workspace_repository_mismatch',
   )
+  check(text(['branch', '--show-current']) !== 'factory-data', 'protected_workspace_branch')
   const head = text(['rev-parse', '--verify', 'HEAD^{commit}'])
   const commit = opts.commit && opts.commit !== 'HEAD' ? opts.commit : head
   check(sha.test(commit) && sha.test(head), 'invalid_local_commit')
@@ -163,7 +164,8 @@ export function snapshot(repo, base, opts) {
     const files = []
     for (let i = 0; i < changes.length; i += 2) {
       const [status, file] = [changes[i], changes[i + 1]]
-      if (status !== 'D') safeFile(file)
+      // A deletion also includes the old contents in a binary patch.
+      safeFile(file)
       files.push({ status, file })
     }
     const bytes = isolated([...diff, '--binary', '--full-index', base, '--'])

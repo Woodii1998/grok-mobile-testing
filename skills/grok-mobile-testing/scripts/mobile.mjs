@@ -17,7 +17,9 @@ import {
   event,
   validateSuite,
 } from './policy.mjs'
-import { kit, root, secure, dependencies, local, load, setup, save, read } from './runtime.mjs'
+import {
+  kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
+} from './runtime.mjs'
 import { snapshot } from './workspace.mjs'
 import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
@@ -25,7 +27,7 @@ import { options, resolveSource, draftRequest, selectBuild, terminal } from './t
 const output = (x) => console.log(JSON.stringify(x))
 const project = 'Woodii1998/grok-mobile-testing'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-const authFile = () => process.env.MOBILE_SDK_STORE || path.join(root, 'auth.json')
+const loginTtlMs = 180 * 24 * 60 * 60 * 1000
 
 function personalEnvironments(repo) {
   const { personalEnvironments } = JSON.parse(
@@ -58,14 +60,27 @@ export function inspectCLI(repo) {
   })
   return { usage, envs }
 }
-export async function session(launch = true) {
-  const { Cursor, FileCredentialStore } = dependencies()
-  const c = await new FileCredentialStore(authFile()).load()
-  check(
-    c && c.apiKey && (!c.apiKeyExpiresAtMs || c.apiKeyExpiresAtMs > Date.now() + 30000),
-    'sdk_login_required',
-  )
-  const me = await Cursor.me({ apiKey: c.apiKey })
+// Only an explicit login may mint a key. Distinguish revocation from a
+// temporary provider failure so retries never rotate a working credential.
+async function existingIdentity(Cursor, store) {
+  const c = await store.load()
+  if (!c?.apiKey) {
+    // A custom path might name an unrelated file. Don't overwrite a bad store.
+    check(!fs.existsSync(store.path), 'invalid_sdk_store')
+    return
+  }
+  if (c.apiKeyExpiresAtMs !== undefined && c.apiKeyExpiresAtMs <= Date.now() + 30000) return
+  try {
+    return { c, me: await Cursor.me({ apiKey: c.apiKey }) }
+  } catch (e) {
+    if (e.status === 401 || (e.code === 'unauthenticated' && !e.isRetryable)) return
+    check(false, 'sdk_identity_check_failed')
+  }
+}
+export async function session(launch = true, { Cursor, FileCredentialStore } = dependencies()) {
+  const current = await existingIdentity(Cursor, new FileCredentialStore(credentialFile()))
+  check(current, 'sdk_login_required')
+  const { c, me } = current
   const who = local('grok', ['whoami'])
   let usage = {}
   try {
@@ -106,6 +121,7 @@ export async function session(launch = true) {
   return {
     api,
     owner,
+    sdkExpiresAtMs: c.apiKeyExpiresAtMs ?? null,
     keyFormat: c.apiKey.startsWith('grok_') ? 'fine_grained' : 'other',
     environments: personalEnvironments,
     used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null,
@@ -123,19 +139,20 @@ export async function verifyEnvironmentRead(api, repo, id) {
     'invalid_build_list',
   )
 }
-async function login() {
-  const { Cursor, FileCredentialStore } = dependencies()
-  const store = new FileCredentialStore(path.join(root, 'auth.json'))
-  check((await Cursor.auth.status({ store })).status === 'logged-out', 'already_signed_in')
+export async function login({ Cursor, FileCredentialStore } = dependencies()) {
+  const store = new FileCredentialStore(credentialFile())
+  const current = await existingIdentity(Cursor, store)
+  if (current)
+    return { signedIn: true, reused: true, sdkExpiresAtMs: current.c.apiKeyExpiresAtMs ?? null }
   const server = http.createServer()
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const host = '127.0.0.1:' + server.address().port
   try {
-    await Cursor.auth.login({
+    const { apiKeyExpiresAtMs } = await Cursor.auth.login({
       store,
       openBrowser: false,
       apiKeyName: 'Mobile checks',
-      apiKeyTtlMs: 7200000,
+      apiKeyTtlMs: loginTtlMs,
       signal: AbortSignal.timeout(600000),
       onLoginUrl: (url) => {
         const u = new URL(url)
@@ -166,7 +183,7 @@ async function login() {
         output({ openInTrustedBrowser: 'http://' + host + '/' })
       },
     })
-    output({ signedIn: true })
+    return { signedIn: true, reused: false, sdkExpiresAtMs: apiKeyExpiresAtMs }
   } finally {
     server.close()
   }
@@ -699,7 +716,7 @@ async function main([op, ...args]) {
     return output({ cleared })
   }
   if (op === 'setup') return output(setup())
-  if (op === 'login') return login()
+  if (op === 'login') return output(await login())
   if (['doctor', 'plan', 'start', 'test', 'update'].includes(op)) {
     const [file, repo, ref, os, suite, mode, version] = args
     const p = profile(read(path.resolve(file)), repo)
@@ -722,6 +739,7 @@ async function main([op, ...args]) {
         const s = await session()
         report.sdk = true
         report.keyFormat = s.keyFormat
+        report.sdkExpiresAtMs = s.sdkExpiresAtMs
         check(envs.length > 0, 'no_existing_authorization')
         await verifyEnvironmentRead(s.api, p.repo, envs[0].id)
         report.environmentRead = true

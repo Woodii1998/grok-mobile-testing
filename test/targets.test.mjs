@@ -40,6 +40,7 @@ test('source flags cannot supply approval or inject a GitHub route', () => {
   for (const name of [
     '',
     'refs/heads/a',
+    'factory-data',
     'a..b',
     'a/../b',
     '-h',
@@ -84,6 +85,7 @@ test('a PR must still be open at an exact commit on the same remote branch', () 
     { repo: 'other/repo' },
     { repo: null },
     { branch: 'main' },
+    { branch: 'factory-data' },
     { sha: 'a'.repeat(40) },
   ])
     assert.throws(() => resolveSource(repo, { pr: 7 }, get({ ...pr, ...change })))

@@ -28,7 +28,7 @@ node "$cli" resume "$id"
 node "$cli" artifacts "$id"
 ```
 
-The SDK login requests a two-hour key in a separate private store. If an email check appears, open the official confirmation in the same browser and finish in the original tab. Never paste a confirmation link into chat or logs. CLI login alone does not establish SDK access.
+The first SDK login requests a 180-day personal key in a separate private store. Later logins reuse a valid key without extending its original expiry. If an email check appears, open the official confirmation in the same browser and finish in the original tab. Never paste a confirmation link into chat or logs. CLI login alone does not establish SDK access.
 
 Require a zero exit from `doctor` and both `sdk: true` and `environmentRead: true`. The latter verifies the selected personal environment and reads its Build list without creating anything. `keyFormat` is a format hint only. A successful read cannot prove write access or log access. A 401 or 403 warrants checking the account and existing permissions before any submission. Do not broaden permissions automatically.
 
@@ -40,13 +40,13 @@ node "$cli" plan "$profile" "$repo" "$app_sha" ios checks batch "$skill_sha" --p
 node "$cli" test "$profile" "$repo" "$app_sha" ios checks batch "$skill_sha" --pr 42 --approved
 ```
 
-Never run unreviewed PR code. Use one selector on `doctor`, `plan` and `start`, `test` or `update`. Subsequent operations use the saved target. Forks, closed PRs, raw Git refs and ambiguous options are rejected. Stop on a moved branch. Inspect the new commit before a separate run. Recheck the current PR head before reporting coverage.
+Never run unreviewed PR code. Use one selector on `doctor`, `plan` and `start`, `test` or `update`. Subsequent operations use the saved target. Forks, closed PRs, the reserved factory-data branch, raw Git refs and ambiguous options are rejected. Stop on a moved branch. Inspect the new commit before a separate run. Recheck the current PR head before reporting coverage.
 
 A saved environment may have an automatic default-branch Build. Wait during `preparing_environment`. That Build never counts for an explicit branch. Only at `needs_trigger`, use `trigger` once. It checks the pinned commit again and sends a [draft Build](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#start-an-environment-build) with the selected branch name in `refs`. Require matching `requestedRefs`, `repoCommits` and worker source evidence before trusting the result. The worker requires a clean checkout at the expected SHA before project setup. A `SKIPPED` Build ends polling and clears preview secrets without verifying tests. Remove its environment like any other finished run.
 
 The trigger refuses conflicting Builds and records the attempt before sending. If the response is ambiguous, inspect status and never remove the request lock. Run status again after watch for a fresh quota reading.
 
-Skip login when already authenticated. The login command starts a short-lived loopback redirect to the SDK provider and requests a two-hour key. Verify the account in that browser. Do not share callback links. Private state lives under `~/.local/state/grok-mobile-testing`. The default SDK store is `auth.json` there. For an already provisioned temporary SDK file, set `MOBILE_SDK_STORE` outside the project when invoking the other commands. Remove only your temporary credential file after use. Local deletion does not revoke a server key.
+Use `login` only for missing, expired or revoked credentials. Verify the account in the official browser flow. Do not share callback links. The SDK stores the key in `~/.local/state/grok-mobile-testing/auth.json` on this machine, shared across checkouts. For a separate store, set `MOBILE_SDK_STORE` to an absolute path in an existing private directory outside Git, including for login. Use 0700 directories and 0600 files. Check `sdkExpiresAtMs` for the issued expiry. Leave the persistent store in place when cleaning up jobs. Remove only deliberately temporary credentials. Revoke keys in the provider dashboard if needed. The longer lifetime never applies to tunnel keys, pairing codes or installer responses.
 
 Use `android` for the second platform. `test` requires `batch`. `update` uses the same arguments as start and creates a separate run for the next commit or workspace snapshot. `resume` rechecks the existing Build by ID. Do not claim it reboots a sleeping VM. The first JSON line with a run ID may precede a transport failure. Keep the run ID and use `resume` or `status`. Never repeat the creation command for an uncertain submission.
 
