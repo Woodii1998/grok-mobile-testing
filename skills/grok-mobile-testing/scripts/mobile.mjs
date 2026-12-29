@@ -17,14 +17,17 @@ import {
   event,
   validateSuite,
 } from './policy.mjs'
-import { kit, root, secure, dependencies, local, load, setup, save, read } from './runtime.mjs'
-import { ticket, serve } from './preview.mjs'
+import {
+  kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
+} from './runtime.mjs'
+import { snapshot } from './workspace.mjs'
+import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
 
 const output = (x) => console.log(JSON.stringify(x))
 const project = 'Woodii1998/grok-mobile-testing'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-const authFile = () => process.env.MOBILE_SDK_STORE || path.join(root, 'auth.json')
+const loginTtlMs = 180 * 24 * 60 * 60 * 1000
 
 function personalEnvironments(repo) {
   const { personalEnvironments } = JSON.parse(
@@ -47,22 +50,37 @@ export function inspectCLI(repo) {
   const usage = JSON.parse(local('grok', ['usage', '--json']))
   const usable = personalEnvironments(repo).filter((e) => matchesRepo(e, repo))
   const envs = usable.map((e) => {
-    const c = typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
+    const c =
+      typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
     return {
       id: e.publicId,
-      platform: c?.platform === 'macos' ? 'macos' : c?.virtualization === 'nested' ? 'nested' : 'other',
+      platform:
+        c?.platform === 'macos' ? 'macos' : c?.virtualization === 'nested' ? 'nested' : 'other',
     }
   })
   return { usage, envs }
 }
-export async function session(launch = true) {
-  const { Cursor, FileCredentialStore } = dependencies()
-  const c = await new FileCredentialStore(authFile()).load()
-  check(
-    c && c.apiKey && (!c.apiKeyExpiresAtMs || c.apiKeyExpiresAtMs > Date.now() + 30000),
-    'sdk_login_required',
-  )
-  const me = await Cursor.me({ apiKey: c.apiKey })
+// Only an explicit login may mint a key. Distinguish revocation from a
+// temporary provider failure so retries never rotate a working credential.
+async function existingIdentity(Cursor, store) {
+  const c = await store.load()
+  if (!c?.apiKey) {
+    // A custom path might name an unrelated file. Don't overwrite a bad store.
+    check(!fs.existsSync(store.path), 'invalid_sdk_store')
+    return
+  }
+  if (c.apiKeyExpiresAtMs !== undefined && c.apiKeyExpiresAtMs <= Date.now() + 30000) return
+  try {
+    return { c, me: await Cursor.me({ apiKey: c.apiKey }) }
+  } catch (e) {
+    if (e.status === 401 || (e.code === 'unauthenticated' && !e.isRetryable)) return
+    check(false, 'sdk_identity_check_failed')
+  }
+}
+export async function session(launch = true, { Cursor, FileCredentialStore } = dependencies()) {
+  const current = await existingIdentity(Cursor, new FileCredentialStore(credentialFile()))
+  check(current, 'sdk_login_required')
+  const { c, me } = current
   const who = local('grok', ['whoami'])
   let usage = {}
   try {
@@ -103,6 +121,7 @@ export async function session(launch = true) {
   return {
     api,
     owner,
+    sdkExpiresAtMs: c.apiKeyExpiresAtMs ?? null,
     keyFormat: c.apiKey.startsWith('grok_') ? 'fine_grained' : 'other',
     environments: personalEnvironments,
     used: Number.isFinite(usage.usedPercent) ? usage.usedPercent : null,
@@ -120,19 +139,20 @@ export async function verifyEnvironmentRead(api, repo, id) {
     'invalid_build_list',
   )
 }
-async function login() {
-  const { Cursor, FileCredentialStore } = dependencies()
-  const store = new FileCredentialStore(path.join(root, 'auth.json'))
-  check((await Cursor.auth.status({ store })).status === 'logged-out', 'already_signed_in')
+export async function login({ Cursor, FileCredentialStore } = dependencies()) {
+  const store = new FileCredentialStore(credentialFile())
+  const current = await existingIdentity(Cursor, store)
+  if (current)
+    return { signedIn: true, reused: true, sdkExpiresAtMs: current.c.apiKeyExpiresAtMs ?? null }
   const server = http.createServer()
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const host = '127.0.0.1:' + server.address().port
   try {
-    await Cursor.auth.login({
+    const { apiKeyExpiresAtMs } = await Cursor.auth.login({
       store,
       openBrowser: false,
       apiKeyName: 'Mobile checks',
-      apiKeyTtlMs: 7200000,
+      apiKeyTtlMs: loginTtlMs,
       signal: AbortSignal.timeout(600000),
       onLoginUrl: (url) => {
         const u = new URL(url)
@@ -163,7 +183,7 @@ async function login() {
         output({ openInTrustedBrowser: 'http://' + host + '/' })
       },
     })
-    output({ signedIn: true })
+    return { signedIn: true, reused: false, sdkExpiresAtMs: apiKeyExpiresAtMs }
   } finally {
     server.close()
   }
@@ -179,7 +199,9 @@ export function bootstrap(job, version) {
     'scripts/cloud/package.json',
     'scripts/cloud/package-lock.json',
   ]
-  const hashes = Object.fromEntries(files.map((f) => [f, sha256(fs.readFileSync(path.join(kit, f)))]))
+  const hashes = Object.fromEntries(
+    files.map((f) => [f, sha256(fs.readFileSync(path.join(kit, f)))]),
+  )
   const code = [
     'import base64,hashlib,json,os,pathlib,subprocess,sys,tempfile,time,urllib.request',
     'job=json.loads(base64.b64decode("' + payload + '"))',
@@ -213,7 +235,7 @@ export function validatePlan(p, ref, os, suite, preview) {
     'invalid_mode',
   )
 }
-function newJob(p, ref, os, suite, preview) {
+function newJob(p, ref, os, suite, preview, workspace) {
   validatePlan(p, ref, os, suite, preview)
   const id = crypto.randomBytes(12).toString('hex')
   const now = Math.floor(Date.now() / 1000)
@@ -221,6 +243,7 @@ function newJob(p, ref, os, suite, preview) {
     id,
     profile: p,
     sha: ref,
+    ...(workspace ? { workspace } : {}),
     os,
     suite,
     preview,
@@ -228,7 +251,7 @@ function newJob(p, ref, os, suite, preview) {
     deadline: now + 4500,
   }
   const dir = secure(path.join(root, id))
-  if (preview !== 'batch') {
+  if (preview !== 'batch' || workspace?.bytes) {
     const kp = load('ssh2').utils.generateKeyPairSync('ed25519')
     const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 })
     job.viewer = kp.public.split(' ').slice(0, 2).join(' ')
@@ -286,7 +309,14 @@ function takeInput(file, job) {
   fs.unlinkSync(file)
   return data
 }
-async function launch(p, ref, os, suite, mode, version, { input, target }) {
+function describeWorkspace(p, ref, opts) {
+  if (!opts.workspace) return {}
+  const { workspace, files, omitted } = snapshot(p.repo, ref, opts)
+  return { workspace, files, omittedUntracked: omitted }
+}
+
+async function launch(p, ref, os, suite, mode, version, opts) {
+  let { input, target } = opts
   const release = JSON.parse(
     local('gh', ['api', 'repos/' + project + '/commits/' + version, '--jq', '{sha:.sha}']),
   )
@@ -296,9 +326,15 @@ async function launch(p, ref, os, suite, mode, version, { input, target }) {
   check(info.envs.length > 0, 'no_existing_authorization')
   const s = await session()
   await verifyEnvironmentRead(s.api, p.repo, info.envs[0].id)
-  const { dir, job } = newJob(p, ref, os, suite, mode)
+  const localSource = opts.workspace && snapshot(p.repo, ref, opts)
+  const { dir, job } = newJob(p, ref, os, suite, mode, localSource?.workspace)
   let install
   try {
+    if (localSource?.bytes.length)
+      fs.writeFileSync(path.join(dir, 'workspace.patch'), localSource.bytes, {
+        flag: 'wx',
+        mode: 0o600,
+      })
     if (input) job.sdkInput = takeInput(input, job)
     install = bootstrap(job, version)
     delete job.sdkInput
@@ -306,7 +342,8 @@ async function launch(p, ref, os, suite, mode, version, { input, target }) {
     cleanup(dir)
     throw e
   }
-  const config = os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
+  const config =
+    os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
   const name = 'mobile-check-' + job.id
   const record = {
     job,
@@ -348,19 +385,26 @@ export async function submitEnvironment(s, dir, record, config) {
   await owned(s, dir, record, env.id)
 }
 async function owned(s, dir, state, id = state.env) {
-  check(s.owner === state.owner && state.name === 'mobile-check-' + state.job.id, 'wrong_owner_or_run')
+  check(
+    s.owner === state.owner && state.name === 'mobile-check-' + state.job.id,
+    'wrong_owner_or_run',
+  )
   if (id === undefined) {
     const repo = state.job.profile.repo
     const matches = s.environments(repo).filter((e) => e?.name === state.name)
     check(matches.length > 0, 'environment_not_visible')
-    check(matches.length === 1 && matchesRepo(matches[0], repo), 'environment_not_unique_or_mismatched')
+    check(
+      matches.length === 1 && matchesRepo(matches[0], repo),
+      'environment_not_unique_or_mismatched',
+    )
     id = matches[0].publicId
   }
   check(typeof id === 'string' && uuid.test(id), 'invalid_environment_id')
   const e = await s.api('/' + id)
   authorize(e, state.job.profile.repo)
   check(e.id === id && e.name === state.name, 'wrong_environment')
-  const c = typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
+  const c =
+    typeof e.environmentJson === 'string' ? JSON.parse(e.environmentJson) : e.environmentJson
   check(
     c &&
       !e.repoFile &&
@@ -387,13 +431,14 @@ async function owned(s, dir, state, id = state.env) {
 }
 export function parsePage(text, id) {
   const events = []
-  let envelope
+  let envelope, uploadTicket
   for (const line of text.split('\n')) {
     const mark = 'GMT1 ' + id + ' '
     const position = line.indexOf(mark)
     if (position < 0) continue
     const body = line.slice(position + mark.length).trim()
     if (/^ticket [A-Za-z0-9+/]{512}$/.test(body)) envelope = body.slice(7)
+    else if (/^upload [A-Za-z0-9+/]{512}$/.test(body)) uploadTicket = body.slice(7)
     else if (body.startsWith('{') && body.length < 768) {
       try {
         events.push(event(JSON.parse(body)))
@@ -402,7 +447,7 @@ export function parsePage(text, id) {
       }
     }
   }
-  return { events, envelope }
+  return { events, envelope, uploadTicket }
 }
 export async function triggerOnce(api, dir, state) {
   const base = '/' + state.env + '/builds'
@@ -437,7 +482,8 @@ export async function triggerOnce(api, dir, state) {
 function hasEvidence(job, events) {
   const steps = new Map()
   for (const e of events) {
-    if (e.rc !== 0 || e.code !== 'ok' || e.failures || e.errors || (e.sha && e.sha !== job.sha))
+    const expected = e.step === 'workspace_tree' ? job.workspace?.tree : job.sha
+    if (e.rc !== 0 || e.code !== 'ok' || e.failures || e.errors || (e.sha && e.sha !== expected))
       return false
     steps.set(e.step, e)
   }
@@ -449,6 +495,7 @@ function hasEvidence(job, events) {
     return report?.tests > (report?.skipped ?? 0)
   }
   if (steps.get('source')?.sha !== job.sha) return false
+  if (job.workspace ? !workspaceMatches(job, events) : needs('workspace_tree')) return false
   if (
     ['checks', 'regression'].includes(suite) &&
     (!needs('check_docs') || (!expo && !needs('check_migration')))
@@ -487,7 +534,41 @@ function hasEvidence(job, events) {
   return expo || (needs('xctest') && tested('test_totals'))
 }
 
-export async function status(s, dir, state) {
+function workspaceMatches(job, events) {
+  const tree = events.filter((e) => e.step === 'workspace_tree')
+  return (
+    tree.length === 1 &&
+    tree[0].sha === job.workspace.tree &&
+    tree[0].digest === job.workspace.digest &&
+    tree[0].rc === 0 &&
+    tree[0].code === 'ok' &&
+    events.some((e) => e.step === 'source' && e.sha === job.sha && e.rc === 0 && e.code === 'ok')
+  )
+}
+
+// Only watch sends the exact bytes approved at submission. Re-reading a mutable
+// checkout here would let the same run silently test different edits.
+async function deliver(dir, job, envelope) {
+  const file = path.join(dir, 'workspace.patch')
+  const stat = fs.lstatSync(file)
+  check(
+    stat.isFile() &&
+      stat.uid === process.getuid() &&
+      !(stat.mode & 0o077) &&
+      stat.size === job.workspace.bytes &&
+      stat.nlink === 1,
+    'unsafe_workspace_patch',
+  )
+  const patch = fs.readFileSync(file)
+  check(sha256(patch) === job.workspace.digest, 'workspace_changed_replan')
+  const keys = read(path.join(dir, 'keys'))
+  const info = ticket(envelope, keys.box, job, true)
+  check(!fs.existsSync(path.join(dir, 'stop')), 'job_closed')
+  await upload(info, keys.viewer, patch)
+  fs.rmSync(file, { force: true })
+}
+
+export async function status(s, dir, state, watching = false) {
   await owned(s, dir, state)
   const base = '/' + state.env + '/builds'
   const id = state.job.id
@@ -537,16 +618,45 @@ export async function status(s, dir, state) {
       : {}),
     events: [],
   }
+  let uploadEnvelope
   let cursor = ''
   for (let i = 0; b.status !== 'SKIPPED' && i < 12; i++) {
     const page = await s.api(
       base + '/' + b.id + '/logs' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
     )
-    const { events, envelope } = parsePage(page.text || '', id)
+    const { events, envelope, uploadTicket } = parsePage(page.text || '', id)
+    if (uploadTicket) uploadEnvelope = uploadTicket
     result.events.push(...events)
-    if (envelope && !closed && fs.existsSync(path.join(dir, 'keys'))) save(dir, 'ticket', { envelope })
+    if (envelope && !closed && fs.existsSync(path.join(dir, 'keys')))
+      save(dir, 'ticket', { envelope })
     if (page.complete || !page.text || !page.nextCursor || cursor === page.nextCursor) break
     cursor = page.nextCursor
+  }
+  if (state.job.workspace) {
+    result.workspace = state.job.workspace
+    result.baseConfirmed = result.sourceConfirmed
+    result.workspaceConfirmed = workspaceMatches(state.job, result.events)
+    result.sourceConfirmed = result.baseConfirmed && result.workspaceConfirmed
+    const patchFile = path.join(dir, 'workspace.patch')
+    if (result.sourceConfirmed) fs.rmSync(patchFile, { force: true })
+    if (
+      !closed &&
+      uploadEnvelope &&
+      result.baseConfirmed &&
+      !result.workspaceConfirmed &&
+      result.events.some(
+        (e) =>
+          e.step === 'workspace_base' && e.sha === state.job.sha && e.rc === 0 && e.code === 'ok',
+      ) &&
+      fs.existsSync(patchFile)
+    ) {
+      result.uploadPending = true
+      if (watching) {
+        await deliver(dir, state.job, uploadEnvelope)
+        result.uploadPending = false
+        result.uploaded = true
+      }
+    }
   }
   const proof = result.sourceConfirmed && hasEvidence(state.job, result.events)
   // Older workers reported only testsRun, which also counts skipped methods.
@@ -554,7 +664,10 @@ export async function status(s, dir, state) {
     (e) => (e.step === 'native_core_summary' && e.skipped !== 0) || e.step.startsWith('skip_'),
   )
   result.verified =
-    proof && !incompleteCore && b.status === 'SUCCEEDED' && result.events.at(-1)?.step === 'complete'
+    proof &&
+    !incompleteCore &&
+    b.status === 'SUCCEEDED' &&
+    result.events.at(-1)?.step === 'complete'
   result.previewAvailable = false
   if (
     !closed &&
@@ -579,7 +692,7 @@ export async function status(s, dir, state) {
   return result
 }
 function cleanup(dir) {
-  for (const file of ['keys', 'ticket', 'approve', 'live']) {
+  for (const file of ['keys', 'ticket', 'approve', 'live', 'workspace.patch']) {
     try {
       fs.unlinkSync(path.join(dir, file))
     } catch (e) {
@@ -603,16 +716,18 @@ async function main([op, ...args]) {
     return output({ cleared })
   }
   if (op === 'setup') return output(setup())
-  if (op === 'login') return login()
+  if (op === 'login') return output(await login())
   if (['doctor', 'plan', 'start', 'test', 'update'].includes(op)) {
     const [file, repo, ref, os, suite, mode, version] = args
     const p = profile(read(path.resolve(file)), repo)
     if (op === 'doctor') {
-      const { target } = options(args.slice(2), false)
+      const opts = options(args.slice(2), false)
+      const base = source(p, opts.target)
       const { usage: u, envs } = inspectCLI(p.repo)
       const report = {
         repo: p.repo,
-        ...source(p, target),
+        ...base,
+        ...describeWorkspace(p, base.sha, opts),
         envs,
         plan: u.plan === 'Ultra' ? 'Ultra' : 'other',
         payAsYouGoOff: u.payAsYouGo?.mode === 'disabled',
@@ -624,6 +739,7 @@ async function main([op, ...args]) {
         const s = await session()
         report.sdk = true
         report.keyFormat = s.keyFormat
+        report.sdkExpiresAtMs = s.sdkExpiresAtMs
         check(envs.length > 0, 'no_existing_authorization')
         await verifyEnvironmentRead(s.api, p.repo, envs[0].id)
         report.environmentRead = true
@@ -649,6 +765,7 @@ async function main([op, ...args]) {
         mode,
         kind: p.kind,
         configDigest: sha256(JSON.stringify(p)),
+        ...describeWorkspace(p, ref, opts),
       })
     }
     check(op !== 'test' || mode === 'batch')
@@ -698,7 +815,7 @@ async function main([op, ...args]) {
   check(['status', 'resume', 'watch'].includes(op), 'unknown_operation')
   const s = await session(false)
   do {
-    const r = await status(s, dir, state)
+    const r = await status(s, dir, state, op === 'watch')
     output(r)
     if (
       op !== 'watch' ||

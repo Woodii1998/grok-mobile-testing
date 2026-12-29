@@ -5,13 +5,16 @@ import http from 'node:http'
 import { check, sha256 } from './policy.mjs'
 import { load, save, read } from './runtime.mjs'
 
-export function ticket(message, key, job) {
+export function ticket(message, key, job, upload = false) {
   check(typeof message === 'string' && /^[A-Za-z0-9+/]{512}$/.test(message), 'invalid_ticket')
-  const value = JSON.parse(privateDecrypt({ key, oaepHash: 'sha256' }, Buffer.from(message, 'base64')))
+  const value = JSON.parse(
+    privateDecrypt({ key, oaepHash: 'sha256' }, Buffer.from(message, 'base64')),
+  )
   check(
     /^[a-z0-9-]{6,63}\.trycloudflare\.com$/.test(value.host) &&
       /^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/.test(value.pub) &&
       value.id === job.id &&
+      (upload ? value.upload === true : value.upload === undefined) &&
       Number.isSafeInteger(value.until) &&
       value.until <= job.deadline &&
       value.until > Date.now() / 1000,
@@ -46,17 +49,71 @@ export function forwardHeaders(h, remote) {
     if (h[key]) next[key] = h[key]
   return next
 }
-export function serve(dir, job, info, privateKey) {
-  const { Client } = load('ssh2'),
-    WS = load('ws')
-  const port = job.os === 'ios' ? 3200 : 3300
-  const remote = '127.0.0.1:' + port
+function connection(info, privateKey, username, exit, WS = load('ws')) {
+  const { Client } = load('ssh2')
   const relay = new WS('wss://' + info.host + '/', {
     handshakeTimeout: 12000,
     perMessageDeflate: false,
     followRedirects: false,
   })
   const ssh = new Client()
+  relay.once('open', () => {
+    const sock = WS.createWebSocketStream(relay)
+    sock.setKeepAlive = sock.setNoDelay = () => sock
+    sock.on('error', exit)
+    ssh.connect({
+      sock,
+      username,
+      privateKey,
+      readyTimeout: 10000,
+      keepaliveInterval: 10000,
+      hostVerifier: (key) => key.equals(Buffer.from(info.pub, 'base64')),
+    })
+  })
+  return { relay, ssh }
+}
+
+export function upload(info, privateKey, patch, WS) {
+  return new Promise((resolve, reject) => {
+    const { relay, ssh } = connection(info, privateKey, 'snapshot', failed, WS)
+    const timer = setTimeout(failed, Math.min(120000, Math.max(1, info.until * 1000 - Date.now())))
+    let done = false
+    function finish(ok) {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (ok) resolve()
+      else reject(Object.assign(new Error('upload_failed'), { safe: 'upload_failed_resume_watch' }))
+      ssh.end()
+      relay.terminate()
+    }
+    function failed() {
+      finish(false)
+    }
+    relay.on('error', failed).on('close', failed)
+    ssh.on('error', failed).on('close', failed)
+    ssh.once('ready', () => {
+      ssh.exec('snapshot', (err, stream) => {
+        if (err) return failed()
+        let reply = ''
+        stream
+          .on('error', failed)
+          .on('data', (chunk) => {
+            reply += chunk.toString()
+            if (reply.length > 64) failed()
+          })
+          .on('end', () => finish(reply === sha256(patch)))
+        stream.end(patch)
+      })
+    })
+  })
+}
+
+export function serve(dir, job, info, privateKey) {
+  const WS = load('ws')
+  const port = job.os === 'ios' ? 3200 : 3300
+  const remote = '127.0.0.1:' + port
+  const { relay, ssh } = connection(info, privateKey, 'viewer', exit)
   let host,
     paired,
     attempts = 0
@@ -212,17 +269,4 @@ export function serve(dir, job, info, privateKey) {
       console.log(JSON.stringify(read(path.join(dir, 'live'))))
     }),
   )
-  relay.once('open', () => {
-    const sock = WS.createWebSocketStream(relay)
-    sock.setKeepAlive = sock.setNoDelay = () => sock
-    sock.on('error', exit)
-    ssh.connect({
-      sock,
-      username: 'viewer',
-      privateKey,
-      readyTimeout: 10000,
-      keepaliveInterval: 10000,
-      hostVerifier: (key) => key.equals(Buffer.from(info.pub, 'base64')),
-    })
-  })
 }

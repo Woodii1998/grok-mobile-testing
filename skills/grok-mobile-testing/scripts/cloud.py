@@ -577,10 +577,45 @@ class Check:
             wanted,
         )
         self.run("remove_origin", "git", "remote", "remove", "origin")
+        overlay = self.job.get("workspace")
+        if overlay:
+            self.emit("workspace_base", sha=wanted)
+            if overlay["bytes"]:
+                self.receive_workspace(overlay)
         if self.suite in ("checks", "regression") and not self.expo:
             self.local_objects(found)
         self.verify()
+        if overlay:
+            self.emit("workspace_tree", sha=overlay["tree"], digest=overlay["digest"])
         self.emit("source", sha=wanted)
+
+    def receive_workspace(self, overlay):
+        require(0 < overlay["bytes"] <= 64 * 1024 * 1024, "source_mismatch")
+        self.relay_tools()
+        relay = self.open_relay(receive=True)
+        patch = HERE / "workspace.patch"
+        try:
+            require(relay.wait(timeout=930) == 0, "not_ready")
+            require(
+                patch.is_file()
+                and not patch.is_symlink()
+                and patch.stat().st_size == overlay["bytes"]
+                and digest(patch) == overlay["digest"],
+                "source_mismatch",
+            )
+            self.run(
+                "workspace_apply",
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "apply",
+                "--index",
+                "--binary",
+                "--whitespace=nowarn",
+                str(patch),
+            )
+        finally:
+            patch.unlink(missing_ok=True)
 
     def local_objects(self, source):
         # Only reuse tracked content already materialized by the provider.
@@ -624,10 +659,20 @@ class Check:
     def verify(self):
         require(
             self.get("git", "rev-parse", "HEAD") == self.job["sha"]
-            and not self.get("git", "status", "--porcelain")
             and not self.get("git", "remote"),
             "source_mismatch",
         )
+        overlay = self.job.get("workspace")
+        if not overlay:
+            require(not self.get("git", "status", "--porcelain"), "source_mismatch")
+            return
+        # Only the approved staged delta may differ from the provider's HEAD.
+        require(
+            self.get("git", "write-tree") == overlay["tree"]
+            and not self.get("git", "ls-files", "--others", "--exclude-standard", "-z"),
+            "source_mismatch",
+        )
+        self.get("git", "diff", "--no-ext-diff", "--quiet", "--")
 
     def prepare(self):
         if self.expo:
@@ -1328,7 +1373,9 @@ class Check:
                 time.sleep(1)
         raise Blocked("not_ready")
 
-    def mirror(self):
+    def relay_tools(self):
+        if getattr(self, "_relay_ready", False):
+            return
         self.run(
             "mirror_dependencies",
             "npm",
@@ -1340,6 +1387,42 @@ class Check:
             "--userconfig=/dev/null",
             cwd=HERE,
         )
+        suffix, h = CF[self.os]
+        binary = HERE / "cloudflared"
+        name = "cloudflared-" + suffix
+        file = HERE / name if self.os == "ios" else binary
+        download(
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/"
+            + name,
+            file,
+            h,
+        )
+        if self.os == "ios":
+            extract_binary(file, "cloudflared", binary)
+        binary.chmod(0o700)
+        self._relay_ready = True
+
+    def open_relay(self, receive=False):
+        relay = subprocess.Popen(
+            ["node", str(HERE / "relay.cjs"), "receive" if receive else "preview"],
+            cwd=HERE,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.children.append(relay)
+        config = {
+            k: self.job[k] for k in ("id", "os", "viewer", "publicKey", "deadline")
+        }
+        if receive:
+            config["workspace"] = self.job["workspace"]
+        relay.stdin.write(json.dumps(config).encode())
+        relay.stdin.close()
+        return relay
+
+    def mirror(self):
+        self.relay_tools()
         if self.os == "ios":
             proc = self.run(
                 "mirror",
@@ -1413,30 +1496,7 @@ class Check:
                 spawn=True,
             )
             self.probe(proc, 3300, "/health")
-        suffix, h = CF[self.os]
-        binary = HERE / "cloudflared"
-        name = "cloudflared-" + suffix
-        file = HERE / name if self.os == "ios" else binary
-        download(
-            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/"
-            + name,
-            file,
-            h,
-        )
-        if self.os == "ios":
-            extract_binary(file, "cloudflared", binary)
-        binary.chmod(0o700)
-        relay = subprocess.Popen(
-            ["node", str(HERE / "relay.cjs")],
-            cwd=HERE,
-            env=self.env,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        self.children.append(relay)
-        relay.stdin.write(json.dumps(self.job).encode())
-        relay.stdin.close()
+        relay = self.open_relay()
         if self.job["preview"] == "refresh":
             marker = inside(self.root, self.profile["marker"])
             original = marker.read_bytes()

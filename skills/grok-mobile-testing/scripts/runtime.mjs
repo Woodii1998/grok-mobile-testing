@@ -15,12 +15,33 @@ export function secure(dir) {
   check(st.isDirectory() && st.uid === process.getuid() && !(st.mode & 0o077), 'unsafe_state_directory')
   return dir
 }
+// The SDK may tighten permissions on load. Reject unsafe destinations before it
+// touches them, including overrides under a Git checkout or a linked worktree.
+export function credentialFile(file = process.env.MOBILE_SDK_STORE || path.join(root, 'auth.json')) {
+  check(path.isAbsolute(file) && path.normalize(file) === file, 'unsafe_sdk_store')
+  const parent = path.dirname(file)
+  const dir = fs.lstatSync(parent, { throwIfNoEntry: false })
+  check(dir?.isDirectory() && dir.uid === process.getuid() && !(dir.mode & 0o077), 'unsafe_sdk_store')
+  for (let dir = fs.realpathSync(parent); ; dir = path.dirname(dir)) {
+    check(!fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false }), 'unsafe_sdk_store')
+    if (dir === path.dirname(dir)) break
+  }
+  const st = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (st) {
+    check(
+      st.isFile() && st.uid === process.getuid() && st.nlink === 1 && !(st.mode & 0o077),
+      'unsafe_sdk_store',
+    )
+  }
+  return file
+}
 export const runtime = path.join(root, sha256(fs.readFileSync(path.join(kit, 'package-lock.json'))))
 export const load = createRequire(path.join(runtime, 'package.json'))
 export function local(bin, args, cwd = secure(root), timeout = 40000) {
   const env = { ...process.env }
   for (const key of Object.keys(env))
-    if (/^(CURSOR_|GROK_|NODE_OPTIONS|NODE_PATH|GH_HOST|GIT_|npm_config_)/i.test(key)) delete env[key]
+    if (/^(CURSOR_|GROK_|MOBILE_SDK_STORE|NODE_OPTIONS|NODE_PATH|GH_HOST|GIT_|npm_config_)/i.test(key))
+      delete env[key]
   try {
     return execFileSync(bin, args, {
       cwd,
