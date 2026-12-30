@@ -1004,6 +1004,7 @@ class Check:
 
     def prepare_sdk(self, packages):
         answer = self.job.pop("sdkInput", None)
+        self.managed_sdk = answer is not None
         if answer is None:
             require(not self.job.get("androidImage"), "license_required")
             return android_root(self.env)
@@ -1073,7 +1074,9 @@ class Check:
             if not (sdk / p.replace(";", "/") / "package.xml").is_file()
         ]
         if missing:
-            require(answer is None, "sdk_missing")
+            # Do not silently repair a verified installation which changed while
+            # project dependencies or core tests ran.
+            require(not self.managed_sdk, "sdk_missing")
             require((cli / "sdkmanager").is_file(), "sdk_missing")
             # EOF on stdin. Never supply an affirmative answer to any agreement.
             self.run(

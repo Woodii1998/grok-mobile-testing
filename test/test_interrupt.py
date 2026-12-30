@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import call, patch
+from tempfile import TemporaryDirectory
 
 path = (
     Path(__file__).resolve().parents[1] / "skills/grok-mobile-testing/scripts/cloud.py"
@@ -103,7 +104,6 @@ class AndroidPreparationTests(unittest.TestCase):
         self.packages = worker.android_packages("27.1.12297006")
 
     def test_image_missing_and_license_mismatch(self):
-        from tempfile import TemporaryDirectory
         with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
               patch.object(self.check, "provision") as install,
               patch.object(self.check, "emit")):
@@ -114,7 +114,6 @@ class AndroidPreparationTests(unittest.TestCase):
                 self.check.prepare_sdk(self.packages)
 
     def test_cached_image_revalidates_terms_and_fails_closed(self):
-        from tempfile import TemporaryDirectory
         with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
               patch.object(worker, "verify_packages") as manifests,
               patch.object(self.check, "provision") as install,
@@ -131,3 +130,21 @@ class AndroidPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.Blocked, "license_required"):
                 self.check.prepare_sdk(self.packages)
             install.assert_not_called()
+
+    def test_missing_component_after_verification_never_runs_unscoped_repair(self):
+        with (TemporaryDirectory() as d, patch.object(worker, "HERE", Path(d)),
+              patch.object(self.check, "run") as command):
+            sdk = Path(d) / "sdk"
+            cli = sdk / "cmdline-tools/latest/bin"
+            cli.mkdir(parents=True)
+            (cli / "sdkmanager").touch()
+            java = Path(d) / "java"
+            java.mkdir()
+            (java / "release").write_text('JAVA_VERSION="17.0.1"')
+            self.check.env["JAVA_HOME"] = str(java)
+            self.check.profile["android"] = {"ndk": "27.1.12297006"}
+            self.check.sdk = sdk
+            self.check.managed_sdk = True
+            with self.assertRaisesRegex(worker.Blocked, "sdk_missing"):
+                self.check.android_setup()
+            command.assert_not_called()

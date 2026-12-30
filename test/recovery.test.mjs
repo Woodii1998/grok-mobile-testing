@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { generateKeyPairSync, publicEncrypt, randomUUID } from 'node:crypto'
+import { imageConfig } from '../skills/grok-mobile-testing/scripts/android.mjs'
 import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 import { status, submitEnvironment } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
 
@@ -276,6 +277,18 @@ test('a recovered Expo Android preview requires the same commit, Metro and JVM e
   }
   const preview = async () => (await status(f.s, f.dir, f.state())).previewAvailable
   assert.equal(await preview(), true)
+  const managed = f.state()
+  managed.job.androidManaged = true
+  const managedPreview = async () => (await status(f.s, f.dir, managed)).previewAvailable
+  assert.equal(await managedPreview(), false)
+  Object.assign(events, { stable_manifest: {}, verified_sdk: {}, sdk_fresh: {} })
+  assert.equal(await managedPreview(), true)
+  events.sdk_image = { digest }
+  assert.equal(await managedPreview(), false)
+  delete events.sdk_fresh
+  assert.equal(await managedPreview(), false)
+  managed.job.androidImage = true
+  assert.equal(await managedPreview(), true)
   build.repoCommits = []
   assert.equal(await preview(), false)
   build.repoCommits = refs
@@ -328,4 +341,28 @@ test('native core preserves skip counts and distinguishes legacy, partial and co
     if (skipped) assert.equal(stored.events[3].step, 'skip_input_unset')
     assert.ok(!JSON.stringify(stored).includes('private'))
   }
+})
+
+test('the exact Dockerfile and context are checked on recovery', async (t) => {
+  const f = fixture(t)
+  Object.assign(f.record.job, { os: 'android', androidImage: true })
+  f.record.baseHash = 'a'.repeat(64)
+  const config = { virtualization: 'nested', install: 'fixture', build: imageConfig }
+  f.env.environmentJson = config
+  await assert.rejects(f.submit, /create_unconfirmed_use_resume/)
+  const saved = f.state()
+  for (const change of [
+    { image: 'replacement' },
+    { snapshot: 'override' },
+    { build: { ...imageConfig, context: '.' } },
+    { build: { ...imageConfig, dockerfile: 'other' } },
+    { build: { ...imageConfig, dockerfileContents: 'FROM scratch' } },
+    { baseInstall: 'unreviewed' },
+    { build: null },
+  ]) {
+    f.env.environmentJson = { ...config, ...change }
+    await assert.rejects(status(f.s, f.dir, saved), /environment_changed/)
+  }
+  f.env.environmentJson = config
+  assert.equal((await status(f.s, f.dir, saved)).phase, 'needs_trigger')
 })

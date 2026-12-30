@@ -341,6 +341,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
       const scoped = recurringInput(job, s.owner)
       if (scoped) {
         job.sdkInput = sdkInput(scoped, job)
+        job.androidManaged = true
         if (!opts.cold) {
           base = androidBase(p.repo, ref, p.android.ndk)
           if (base) job.androidImage = true
@@ -528,8 +529,11 @@ function hasEvidence(job, events) {
     if (!optional && (!needs('native_core') || !tested('native_core_summary'))) return false
   }
   if (!['smoke', 'tests', 'full'].includes(suite)) return true
-  if (job.androidImage && (!needs('verified_sdk') ||
-    !(steps.get('sdk_image')?.digest || needs('sdk_fresh')))) return false
+  if (job.androidManaged || job.androidImage) {
+    if (!needs('stable_manifest', 'verified_sdk')) return false
+    const image = !!steps.get('sdk_image')?.digest
+    if (image === needs('sdk_fresh') || (image && !job.androidImage)) return false
+  }
   const digest = steps.get('package')?.digest
   if (
     !digest ||
@@ -769,7 +773,13 @@ async function main([op, ...args]) {
         const s = await session()
         report.sdk = true
         report.grokSdkAuthenticated = true
-        report.androidAuto = permission(p.repo, s.owner)
+        try {
+          report.androidAuto = permission(p.repo, s.owner)
+        } catch {
+          // A malformed Android-only store must not disable unrelated iOS jobs.
+          report.androidAuto = false
+          report.androidGrantError = 'invalid_android_grant'
+        }
         report.androidSdk = 'checked_in_build'
         report.keyFormat = s.keyFormat
         report.sdkExpiresAtMs = s.sdkExpiresAtMs

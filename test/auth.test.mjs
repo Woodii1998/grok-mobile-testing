@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { credentialFile, kit } from '../skills/grok-mobile-testing/scripts/runtime.mjs'
 import { login, session, verifyEnvironmentRead } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
+import { androidBase, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
+import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 
 const repo = 'example-org/orbit'
 const id = randomUUID()
@@ -157,8 +159,6 @@ test('login never overwrites an existing file the SDK did not recognize', async 
   assert.equal(fs.readFileSync(file, 'utf8'), 'unrelated')
 })
 
-import { androidBase, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
-import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 
 test('owner decision survives worktrees but cannot cross account, license, repo or test scope', (t) => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-approval-'))
