@@ -27,6 +27,26 @@ class CancellationTests(unittest.TestCase):
             }
         )
 
+    def test_android_batch_gradle_uses_spare_time_but_keeps_the_absolute_deadline(self):
+        check = self.check
+        check.job.update(androidManaged=True, preview="batch", deadline=1200)
+        self.assertEqual(check.gradle_timeout("build"), 2400)
+        self.assertEqual(check.gradle_timeout("android_tests"), 2400)
+        self.assertEqual(check.gradle_timeout("jvm"), 900)
+        with (
+            patch.object(worker.time, "time", return_value=1080),
+            patch.object(worker.subprocess, "Popen") as spawn,
+            patch.object(check, "emit"),
+        ):
+            spawn.return_value.wait.return_value = 0
+            check.run("android_tests", "example", timeout=check.gradle_timeout("android_tests"))
+            spawn.return_value.wait.assert_called_once_with(timeout=120)
+        self.assertEqual(check.job["deadline"], 1200)
+        for managed, mode in [(False, "batch"), (True, "view"), (True, "control")]:
+            check.job.update(androidManaged=managed, preview=mode)
+            self.assertEqual(check.gradle_timeout("build"), 1500)
+            self.assertEqual(check.gradle_timeout("android_tests"), 900)
+
     def test_timeout_or_signal_kills_group_and_reaps_before_reporting(self):
         for error in (
             worker.Blocked("timeout"),

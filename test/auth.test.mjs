@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { credentialFile, kit } from '../skills/grok-mobile-testing/scripts/runtime.mjs'
 import { login, session, verifyEnvironmentRead } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
-import { androidBase, imageAdmission, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
+import { androidBase, batchPollMs, imageAdmission, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
 import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 
 const repo = 'example-org/orbit'
@@ -224,4 +224,16 @@ test('only a managed Android image can wait for export without extending job or 
   for (const patch of [{ os: 'ios' }, { suite: 'core' }, { androidManaged: false }, { androidImage: false }])
     assert.throws(() => imageAdmission({ ...job, ...patch }), /invalid_android_base/)
   assert.deepEqual(job, before)
+})
+
+test('slow polling is limited to active, read-only managed batches away from expiry', () => {
+  const job = {
+    os: 'android', suite: 'full', androidManaged: true, preview: 'batch',
+    deadline: Date.now() / 1000 + 3600,
+  }
+  assert.equal(batchPollMs(job, 'IN_PROGRESS'), 60000)
+  assert.equal(batchPollMs(job, 'waiting'), 15000)
+  for (const patch of [{ workspace: {} }, { preview: 'view' }, { androidManaged: false },
+    { os: 'ios' }, { deadline: Date.now() / 1000 + 30 }])
+    assert.equal(batchPollMs({ ...job, ...patch }, 'IN_PROGRESS'), 15000)
 })

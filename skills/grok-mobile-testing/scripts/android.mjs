@@ -44,6 +44,15 @@ export function imageAdmission(job) {
   return Math.min(job.admitUntil + 15 * 60, job.sdkInput.until, job.deadline - 35 * 60)
 }
 
+// Log scans can span several API pages. Poll long-running Android batches
+// less often, keeping the original cadence during upload, preview and startup.
+export function batchPollMs(job, phase) {
+  if (phase === 'IN_PROGRESS' && job.androidManaged && deviceSuite(job) &&
+      job.preview === 'batch' && !job.workspace && job.deadline > Date.now() / 1000 + 90)
+    return 60000
+  return 15000
+}
+
 // Inline Dockerfiles are gated by the provider. Only select the reviewed recipe
 // in the exact remote source. Older branches (and offline lookups) go cold.
 const directory = '.agents/skills/grok-mobile-testing/references/android'

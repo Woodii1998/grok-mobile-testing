@@ -1137,10 +1137,23 @@ class Check:
         self.emit("device", device=self.device, abi=abi)
         return abi
 
+    def gradle_timeout(self, step):
+        # Cold Gradle homes and nested emulation can exhaust the old phase
+        # limits on shared hosts. run() still clamps each wait to the same
+        # absolute job deadline. Never grant extra time to an interactive job.
+        if (
+            self.os == "android"
+            and self.job.get("androidManaged")
+            and self.job.get("preview") == "batch"
+            and step in ("build", "android_tests")
+        ):
+            return 40 * 60
+        return 1500 if step == "build" else 900
+
     def gradle_tests(self, step, *args, cwd=None):
         result = None
         try:
-            self.run(step, *args, cwd=cwd)
+            self.run(step, *args, cwd=cwd, timeout=self.gradle_timeout(step))
         finally:
             failed = set()
             try:
@@ -1186,7 +1199,7 @@ class Check:
         ]
         if a["channelScript"]:
             runner = ["node", str(inside(self.root, a["channelScript"])), "google-play"]
-            self.run("build", *runner, "build", *flags, timeout=1500)
+            self.run("build", *runner, "build", *flags, timeout=self.gradle_timeout("build"))
             if self.suite in ("tests", "full"):
                 require(a["tasks"])
                 self.gradle_tests("jvm", *runner, "versions", *a["tasks"], *flags)
@@ -1197,7 +1210,7 @@ class Check:
                 ":app:assembleDebug",
                 *flags[:1],
                 cwd=folder,
-                timeout=1500,
+                timeout=self.gradle_timeout("build"),
             )
             if self.suite in ("tests", "full"):
                 self.gradle_tests(

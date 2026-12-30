@@ -20,7 +20,9 @@ import {
 import {
   kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
 } from './runtime.mjs'
-import { androidBase, deviceSuite, imageAdmission, imageConfig, license, permission, recurringInput } from './android.mjs'
+import {
+  androidBase, batchPollMs, deviceSuite, imageAdmission, imageConfig, license, permission, recurringInput,
+} from './android.mjs'
 import { snapshot } from './workspace.mjs'
 import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
@@ -871,7 +873,7 @@ async function main([op, ...args]) {
       terminal(r.phase)
     )
       return
-    await wait(15000)
+    await wait(batchPollMs(state.job, r.phase))
   } while (Date.now() / 1000 < state.job.deadline)
   cleanup(dir)
   check(false, 'expired')
