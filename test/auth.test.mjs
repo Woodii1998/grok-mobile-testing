@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { credentialFile } from '../skills/grok-mobile-testing/scripts/runtime.mjs'
+import { credentialFile, kit } from '../skills/grok-mobile-testing/scripts/runtime.mjs'
 import { login, session, verifyEnvironmentRead } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
 
 const repo = 'example-org/orbit'
@@ -189,13 +189,25 @@ test('owner decision survives worktrees but cannot cross account, license, repo 
   assert.equal(input(), undefined)
 })
 
-test('base image is stable across PRs and contains no checkout, answer or credential', () => {
-  const sha = 'c'.repeat(40)
+test('only a byte-identical recipe at the selected remote SHA enables the image', () => {
+  const ref = 'c'.repeat(40)
   const ndk = '27.1.12297006'
-  const image = androidBase(sha, ndk)
-  assert.deepEqual(image, androidBase(sha, ndk))
-  assert.match(image.dockerfileContents, /FROM .*@sha256:[a-f0-9]{64}/)
-  assert.doesNotMatch(image.dockerfileContents, /COPY|^ADD |sdkInput|answer|--licenses|token|apiKey/im)
-  assert.throws(() => androidBase('main', ndk))
-  assert.throws(() => androidBase(sha, ndk + ' && id'))
+  const file = fs.readFileSync(path.join(kit, 'references/android/Dockerfile'))
+  const run = (_, args) => {
+    assert.ok(args[1].endsWith('/Dockerfile?ref=' + ref))
+    return JSON.stringify({ type: 'file', encoding: 'base64', content: file.toString('base64') })
+  }
+  const image = androidBase(repo, ref, ndk, run)
+  assert.equal(image.digest, sha256(file))
+  assert.deepEqual(Object.keys(image.build).sort(), ['context', 'dockerfile'])
+  assert.match(file.toString(), /FROM .*@sha256:[a-f0-9]{64}/)
+  assert.doesNotMatch(file.toString(), /COPY|^ADD |sdkInput|answer|--licenses|token|apiKey/im)
+  assert.throws(() => androidBase(repo, 'main', ndk, run))
+  assert.throws(() => androidBase(repo, ref, ndk, () => JSON.stringify({
+    type: 'file', encoding: 'base64', content: 'ZmFrZQ==',
+  })), /android_recipe_mismatch/)
+  assert.equal(androidBase(repo, ref, '28.1.12345678', assert.fail), undefined)
+  assert.equal(androidBase(repo, ref, ndk, () => {
+    throw Object.assign(new Error(), { safe: 'local_gh_failed' })
+  }), undefined)
 })

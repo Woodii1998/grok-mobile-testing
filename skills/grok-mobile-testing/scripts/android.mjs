@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { check, github, sha, sha256 } from './policy.mjs'
-import { kit, root, secure, read, save, credentialFile } from './runtime.mjs'
+import { kit, root, secure, read, save, credentialFile, local } from './runtime.mjs'
 
 export const license = '04014192ecec9cc6ad88bf0495cce9be4b8f715471cd514c2ee1e3f827b4583e'
 export const deviceSuite = (job) =>
@@ -36,23 +36,27 @@ export function recurringInput(job, owner, state = root) {
   }
 }
 
-// The platform's layer cache is independent of each ephemeral environment.
-// Never interpolate app sources, grants, job IDs, task timestamps or credentials.
-// The image installer reads EOF. Only the disposable worker can relay a response.
-export function androidBase(version, ndk) {
-  check(sha.test(version) && /^\d{2}\.\d\.\d{7,8}$/.test(ndk), 'invalid_android_base')
-  const worker = sha256(fs.readFileSync(path.join(kit, 'scripts/cloud.py')))
-  const url = 'https://raw.githubusercontent.com/Woodii1998/grok-mobile-testing/' +
-    version + '/skills/grok-mobile-testing/scripts/cloud.py'
-  const dockerfileContents = [
-    'FROM node:24-bookworm@sha256:6d0f2491e51b4048eed896495be5b492622e469ccfd8f232ca01304ad639c40c',
-    'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ' +
-      'openjdk-17-jdk-headless python3 git unzip zip sudo rsync libgl1 libglu1-mesa libnss3 ' +
-      'libpulse0 libx11-6 libxcomposite1 libxcursor1 libxi6 libxkbcommon0 libxrandr2 libxtst6 ' +
-      'libasound2 libxcb-cursor0 libxkbcommon-x11-0 libdbus-1-3 libvulkan1 && rm -rf /var/lib/apt/lists/*',
-    'RUN mkdir /opt/gmt && cd /opt/gmt && curl -fsS --retry 3 ' + url + ' -o cloud.py && ' +
-      'echo "' + worker + '  cloud.py" | sha256sum -c - && ' +
-      'python3 -I cloud.py --android-image ' + ndk + ' && rm cloud.py && chmod -R a+rX /opt/gmt',
-  ].join('\n') + '\n'
-  return { dockerfileContents }
+// Inline Dockerfiles are gated by the provider. Only select the reviewed recipe
+// in the exact remote source. Older branches (and offline lookups) go cold.
+const directory = '.agents/skills/grok-mobile-testing/references/android'
+export const imageConfig = {
+  dockerfile: '../' + directory + '/Dockerfile',
+  context: '../' + directory,
+}
+
+export function androidBase(repo, ref, ndk, run = local) {
+  check(sha.test(ref) && github(repo) === repo, 'invalid_android_base')
+  if (ndk !== '27.1.12297006') return
+  const recipe = fs.readFileSync(path.join(kit, 'references/android/Dockerfile'))
+  let file
+  try {
+    file = JSON.parse(run('gh', ['api', 'repos/' + repo + '/contents/' + directory +
+      '/Dockerfile?ref=' + ref, '--jq', '{type,encoding,content}']))
+  } catch (e) {
+    if (e.safe === 'local_gh_failed') return
+    throw e
+  }
+  check(file.type === 'file' && file.encoding === 'base64' &&
+    Buffer.from(file.content, 'base64').equals(recipe), 'android_recipe_mismatch')
+  return { build: imageConfig, digest: sha256(recipe) }
 }

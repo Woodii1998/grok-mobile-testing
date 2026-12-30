@@ -20,7 +20,7 @@ import {
 import {
   kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
 } from './runtime.mjs'
-import { androidBase, deviceSuite, license, permission, recurringInput } from './android.mjs'
+import { androidBase, deviceSuite, imageConfig, license, permission, recurringInput } from './android.mjs'
 import { snapshot } from './workspace.mjs'
 import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
@@ -329,7 +329,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
   await verifyEnvironmentRead(s.api, p.repo, info.envs[0].id)
   const localSource = opts.workspace && snapshot(p.repo, ref, opts)
   const { dir, job } = newJob(p, ref, os, suite, mode, localSource?.workspace)
-  let install, build
+  let install, base
   try {
     if (localSource?.bytes.length)
       fs.writeFileSync(path.join(dir, 'workspace.patch'), localSource.bytes, {
@@ -342,8 +342,8 @@ async function launch(p, ref, os, suite, mode, version, opts) {
       if (scoped) {
         job.sdkInput = sdkInput(scoped, job)
         if (!opts.cold) {
-          build = androidBase(version, p.android.ndk)
-          job.androidImage = true
+          base = androidBase(p.repo, ref, p.android.ndk)
+          if (base) job.androidImage = true
         }
       }
     }
@@ -355,7 +355,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
   }
   const config =
     os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
-  if (build) config.build = build
+  if (base) config.build = base.build
   const name = 'mobile-check-' + job.id
   const record = {
     job,
@@ -363,7 +363,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
     name,
     owner: s.owner,
     installHash: sha256(install),
-    ...(build ? { baseHash: sha256(build.dockerfileContents) } : {}),
+    ...(base ? { baseHash: base.digest } : {}),
     usedBefore: s.used,
     target,
   }
@@ -423,9 +423,8 @@ async function owned(s, dir, state, id = state.env) {
       !e.repoFile &&
       !c.baseInstall && !c.image && !c.snapshot &&
       (state.baseHash
-        ? state.job.androidImage && Object.keys(c.build ?? {}).join() === 'dockerfileContents' &&
-          typeof c.build.dockerfileContents === 'string' &&
-          sha256(c.build.dockerfileContents) === state.baseHash
+        ? state.job.androidImage && Object.keys(c.build ?? {}).sort().join() === 'context,dockerfile' &&
+          c.build.dockerfile === imageConfig.dockerfile && c.build.context === imageConfig.context
         : !c.build) &&
       typeof c.install === 'string' &&
       sha256(c.install) === state.installHash &&
@@ -630,6 +629,7 @@ export async function status(s, dir, state, watching = false) {
     version: state.version,
     usedBefore: state.usedBefore,
     ...(state.baseHash ? { androidBase: state.baseHash } : {}),
+    ...(b.failure?.type === 'TERMINAL_FAILURE' ? { infrastructureFailure: true } : {}),
     phase: b.status,
     build: b.id,
     sha: state.job.sha,
