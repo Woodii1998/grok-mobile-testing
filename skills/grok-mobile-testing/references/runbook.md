@@ -104,7 +104,7 @@ node "$cli" stop "$id" --remove-environment
 node "$cli" sweep
 ```
 
-Stop without the flag closes the local preview only. With the flag the CLI removes the run-specific personal environment after owner, repository, name and install hash checks. Use it after recording the final build state. Deletion does not prove immediate machine termination. The worker has a 25-minute admission window and a 75-minute deadline from submission. Provider timeouts may be shorter. Sweep removes expired local relay secrets, including those left after a crash. A Build snapshot cannot preserve running services. Check for leftovers if interrupted.
+Stop without the flag closes the local preview only. With the flag the CLI removes the run-specific personal environment after owner, repository, name and install hash checks. Use it after recording the final build state. Deletion does not prove immediate machine termination. The worker normally has 25 minutes to start. Only reviewed Android image jobs with a matching recurring decision have up to 40 minutes for image export and system setup, capped by the installation response expiry. The 75-minute overall deadline from submission is unchanged. Provider timeouts may be shorter. Sweep removes expired local relay secrets, including those left after a crash. A Build snapshot cannot preserve running services. Check for leftovers if interrupted.
 
 Status output and the local result file contain filtered evidence only. The CLI checks the provider commit, recorded source, required stages, test reports and installed digest where applicable. Treat `verified` as a check of automated evidence only. Report skipped cases and browser interaction separately.
 

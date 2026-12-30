@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { credentialFile, kit } from '../skills/grok-mobile-testing/scripts/runtime.mjs'
 import { login, session, verifyEnvironmentRead } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
-import { androidBase, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
+import { androidBase, imageAdmission, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
 import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 
 const repo = 'example-org/orbit'
@@ -210,4 +210,18 @@ test('only a byte-identical recipe at the selected remote SHA enables the image'
   assert.equal(androidBase(repo, ref, ndk, () => {
     throw Object.assign(new Error(), { safe: 'local_gh_failed' })
   }), undefined)
+})
+
+test('only a managed Android image can wait for export without extending job or reply', () => {
+  const job = {
+    os: 'android', suite: 'smoke', androidManaged: true, androidImage: true,
+    admitUntil: 1500, sdkInput: { until: 3600 }, deadline: 4500,
+  }
+  const before = structuredClone(job)
+  assert.equal(imageAdmission(job), 2400)
+  assert.equal(imageAdmission({ ...job, sdkInput: { until: 1900 } }), 1900)
+  assert.equal(imageAdmission({ ...job, deadline: 4200 }), 2100)
+  for (const patch of [{ os: 'ios' }, { suite: 'core' }, { androidManaged: false }, { androidImage: false }])
+    assert.throws(() => imageAdmission({ ...job, ...patch }), /invalid_android_base/)
+  assert.deepEqual(job, before)
 })

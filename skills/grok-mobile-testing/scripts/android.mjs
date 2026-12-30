@@ -36,6 +36,14 @@ export function recurringInput(job, owner, state = root) {
   }
 }
 
+// Image export and the provider's desktop setup can outlast normal startup.
+// Allow 15 extra minutes, leaving at least 35 minutes for the actual checks.
+// Never extend the install response, relay credentials, or overall deadline.
+export function imageAdmission(job) {
+  check(deviceSuite(job) && job.androidManaged && job.androidImage, 'invalid_android_base')
+  return Math.min(job.admitUntil + 15 * 60, job.sdkInput.until, job.deadline - 35 * 60)
+}
+
 // Inline Dockerfiles are gated by the provider. Only select the reviewed recipe
 // in the exact remote source. Older branches (and offline lookups) go cold.
 const directory = '.agents/skills/grok-mobile-testing/references/android'

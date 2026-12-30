@@ -20,7 +20,7 @@ import {
 import {
   kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
 } from './runtime.mjs'
-import { androidBase, deviceSuite, imageConfig, license, permission, recurringInput } from './android.mjs'
+import { androidBase, deviceSuite, imageAdmission, imageConfig, license, permission, recurringInput } from './android.mjs'
 import { snapshot } from './workspace.mjs'
 import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
@@ -344,7 +344,10 @@ async function launch(p, ref, os, suite, mode, version, opts) {
         job.androidManaged = true
         if (!opts.cold) {
           base = androidBase(p.repo, ref, p.android.ndk)
-          if (base) job.androidImage = true
+          if (base) {
+            job.androidImage = true
+            job.admitUntil = imageAdmission(job)
+          }
         }
       }
     }
