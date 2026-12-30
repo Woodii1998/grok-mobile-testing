@@ -175,11 +175,30 @@ def verify_packages(packages):
     require(found == set(packages), "license_required")
 
 
+IMAGE = "system-images;android-35;google_apis;x86_64"
+BASE = Path("/opt/gmt")
+
+
+def android_packages(ndk):
+    require(re.fullmatch(r"\d{2}\.\d\.\d{7,8}", ndk), "identity_mismatch")
+    return [
+        "platform-tools",
+        "emulator",
+        "platforms;android-36",
+        "build-tools;35.0.0",
+        "build-tools;36.0.0",
+        "cmake;3.22.1",
+        "ndk;" + ndk,
+        IMAGE,
+    ]
+
+
 def android_root(env):
     locations = [
         env.get("ANDROID_SDK_ROOT"),
         env.get("ANDROID_HOME"),
         Path.home() / "Android/Sdk",
+        Path.home() / "android-sdk",
         "/opt/android-sdk",
         "/usr/local/lib/android/sdk",
     ]
@@ -847,8 +866,11 @@ class Check:
                 else:
                     self.emit("platform_test_absent")
 
-    def provision(self, packages, answer):
-        approved_inputs(answer, self.job)
+    def provision(self, packages, answer, *, image=False):
+        if image:
+            require(HERE == BASE and answer is None, "identity_mismatch")
+        else:
+            approved_inputs(answer, self.job)
         verify_packages(packages + ["cmdline-tools;latest"])
         self.emit("stable_manifest")
         sdk = HERE / "sdk"
@@ -901,7 +923,7 @@ class Check:
             args,
             cwd=HERE,
             env=self.env,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL if image else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -918,6 +940,7 @@ class Check:
                 received += chunk
                 require(len(received) < 2000000, "license_required")
                 if b"Accept?" in received:
+                    require(not image, "license_required")
                     match_license(received.decode("utf-8", "strict"), answer["digest"])
                     approved_inputs(answer, self.job)
                     proc.stdin.write(answer["answer"].encode("ascii") + b"\n")
@@ -930,7 +953,8 @@ class Check:
             )
             if not delivered:
                 self.emit("sdk_no_prompt")
-                approved_inputs(answer, self.job)
+                if not image:
+                    approved_inputs(answer, self.job)
                 require(
                     b"not accepted" not in received.lower()
                     and b"accept the license" not in received.lower(),
@@ -939,9 +963,12 @@ class Check:
             require(rc == 0, "sdk_missing")
         finally:
             terminate(proc)
-        # Some stable command tools finish without interactive questions.
-        # Require both the owner's scoped response and the installed metadata.
-        approved_inputs(answer, self.job)
+        if not image:
+            approved_inputs(answer, self.job)
+        self.verify_sdk(sdk, packages)
+        return sdk
+
+    def verify_sdk(self, sdk, packages):
         self.emit("verify_installed_metadata")
         for name in packages:
             meta = sdk / name.replace(";", "/") / "package.xml"
@@ -970,30 +997,41 @@ class Check:
                             "different_license", "license_required", 1, digest=actual
                         )
                         raise Blocked("license_required")
+        for tool in ("cmdline-tools/latest/bin/sdkmanager", "cmdline-tools/latest/bin/avdmanager",
+                     "platform-tools/adb", "emulator/emulator"):
+            require(os.access(sdk / tool, os.X_OK), "sdk_missing")
         self.emit("verified_sdk")
+
+    def prepare_sdk(self, packages):
+        answer = self.job.pop("sdkInput", None)
+        if answer is None:
+            require(not self.job.get("androidImage"), "license_required")
+            return android_root(self.env)
+        approved_inputs(answer, self.job)
+        if self.job.get("androidImage"):
+            marker = BASE / "instance"
+            if marker.is_file():
+                require(not marker.is_symlink() and marker.stat().st_size == 32, "identity_mismatch")
+                verify_packages(packages + ["cmdline-tools;latest"])
+                self.emit("stable_manifest")
+                try:
+                    self.verify_sdk(BASE / "sdk", packages)
+                except Blocked as exc:
+                    if str(exc) != "sdk_missing":
+                        raise
+                else:
+                    self.emit("sdk_image", digest=digest(marker))
+                    return BASE / "sdk"
+            self.emit("sdk_image_unavailable")
+        sdk = self.provision(packages, answer)
+        self.emit("sdk_fresh")
         return sdk
 
     def android_setup(self):
-        require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
-        self.emit("kvm")
         ndk = self.profile["android"]["ndk"]
-        image = "system-images;android-35;google_apis;x86_64"
-        packages = [
-            "platform-tools",
-            "emulator",
-            "platforms;android-36",
-            "build-tools;35.0.0",
-            "build-tools;36.0.0",
-            "cmake;3.22.1",
-            "ndk;" + ndk,
-            image,
-        ]
-        answer = self.job.get("sdkInput")
-        sdk = (
-            self.provision(packages, answer)
-            if answer is not None
-            else android_root(self.env)
-        )
+        packages = android_packages(ndk)
+        image = IMAGE
+        sdk = self.sdk
         self.env.update(
             ANDROID_HOME=str(sdk),
             ANDROID_SDK_ROOT=str(sdk),
@@ -1526,6 +1564,11 @@ class Check:
         )
         require(time.time() < self.job["admitUntil"], "expired")
         self.source()
+        # Validate the toolchain before executing any application scripts.
+        if self.os == "android" and self.suite in ("smoke", "tests", "full"):
+            require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
+            self.emit("kvm")
+            self.sdk = self.prepare_sdk(android_packages(self.profile["android"]["ndk"]))
         self.emit("prepare")
         self.prepare()
         if self.suite in ("smoke", "tests", "full"):
@@ -1551,6 +1594,17 @@ class Check:
 
 
 def main():
+    if HERE == BASE and len(sys.argv) == 3 and sys.argv[1] == "--android-image":
+        # Immutable image preparation. No repo, credential, device, or interactive input.
+        signal.alarm(900)
+        run = Check(dict(id="image", profile=dict(kind="native"), os="android",
+                         suite="image", deadline=time.time() + 900))
+        try:
+            run.provision(android_packages(sys.argv[2]), None, image=True)
+            (BASE / "instance").write_bytes(os.urandom(32))
+            return 0
+        finally:
+            run.close()
     if not HERE.name.startswith("mobile-check-"):
         return 2
     if len(sys.argv) == 3 and sys.argv[1] == "--native-core":

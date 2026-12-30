@@ -156,3 +156,46 @@ test('login never overwrites an existing file the SDK did not recognize', async 
   assert.deepEqual(requests, [])
   assert.equal(fs.readFileSync(file, 'utf8'), 'unrelated')
 })
+
+import { androidBase, license, permission, recurringInput } from '../skills/grok-mobile-testing/scripts/android.mjs'
+import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
+
+test('owner decision survives worktrees but cannot cross account, license, repo or test scope', (t) => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-approval-'))
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }))
+  const owner = 'a'.repeat(64)
+  const job = { os: 'android', suite: 'tests', profile: { repo }, sha: 'b'.repeat(40),
+    deadline: Math.floor(Date.now() / 1000) + 4000 }
+  const input = (patch = {}, account = owner) => recurringInput({ ...job, ...patch }, account, state)
+  assert.equal(input(), undefined)
+  assert.throws(() => permission(repo, owner, 'allow', 'a'.repeat(64), state), /license_required/)
+  assert.equal(permission(repo, owner, 'allow', license, state), true)
+  assert.equal(input().sha, job.sha)
+  assert.ok(input().until <= Date.now() / 1000 + 3600)
+  assert.equal(input({ suite: 'full', sha: 'e'.repeat(40) }).sha, 'e'.repeat(40))
+  assert.equal(input({ profile: { repo: 'example-org/other' } }), undefined)
+  assert.equal(input({}, 'b'.repeat(64)), undefined)
+  for (const patch of [{ os: 'ios' }, { suite: 'core' }, { suite: 'regression' }])
+    assert.equal(input(patch), undefined)
+  const file = path.join(state, 'android', sha256(repo) + '.json')
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  fs.chmodSync(file, 0o644)
+  assert.throws(() => input(), /unsafe_sdk_store/)
+  fs.chmodSync(file, 0o600)
+  fs.writeFileSync(file, JSON.stringify({ schema: 1, owner, repo, digest: 'd'.repeat(64) }))
+  assert.equal(input(), undefined)
+  permission(repo, owner, 'allow', license, state)
+  permission(repo, undefined, 'revoke', undefined, state)
+  assert.equal(input(), undefined)
+})
+
+test('base image is stable across PRs and contains no checkout, answer or credential', () => {
+  const sha = 'c'.repeat(40)
+  const ndk = '27.1.12297006'
+  const image = androidBase(sha, ndk)
+  assert.deepEqual(image, androidBase(sha, ndk))
+  assert.match(image.dockerfileContents, /FROM .*@sha256:[a-f0-9]{64}/)
+  assert.doesNotMatch(image.dockerfileContents, /COPY|^ADD |sdkInput|answer|--licenses|token|apiKey/im)
+  assert.throws(() => androidBase('main', ndk))
+  assert.throws(() => androidBase(sha, ndk + ' && id'))
+})

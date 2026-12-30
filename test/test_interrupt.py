@@ -90,3 +90,44 @@ class CancellationTests(unittest.TestCase):
             service = self.check.run("service", "tool", spawn=True)
             self.assertEqual(self.check.children, [service])
             self.assertEqual(child.wait.call_count, 2)
+
+
+class AndroidPreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.check = worker.Check(dict(id="sample", profile=dict(kind="native", repo="example/repo"),
+                                       os="android", suite="tests", deadline=9_000_000_000,
+                                       sha="a" * 40, androidImage=True))
+        self.check.job["sdkInput"] = dict(
+            sha="a" * 40, repo="example/repo", digest=worker.SDK_LICENSE,
+            answer="y", until=8_000_000_000)
+        self.packages = worker.android_packages("27.1.12297006")
+
+    def test_image_missing_and_license_mismatch(self):
+        from tempfile import TemporaryDirectory
+        with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
+              patch.object(self.check, "provision") as install,
+              patch.object(self.check, "emit")):
+            self.check.prepare_sdk(self.packages)
+            install.assert_called_once()
+            self.assertNotIn("sdkInput", self.check.job)
+            with self.assertRaisesRegex(worker.Blocked, "license_required"):
+                self.check.prepare_sdk(self.packages)
+
+    def test_cached_image_revalidates_terms_and_fails_closed(self):
+        from tempfile import TemporaryDirectory
+        with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
+              patch.object(worker, "verify_packages") as manifests,
+              patch.object(self.check, "provision") as install,
+              patch.object(self.check, "emit") as emit,
+              patch.object(self.check, "verify_sdk") as verify):
+            (Path(d) / "instance").write_bytes(b"m" * 32)
+            scoped = self.check.job["sdkInput"]
+            self.assertEqual(self.check.prepare_sdk(self.packages), Path(d) / "sdk")
+            manifests.assert_called_once()
+            verify.assert_called_once()
+            self.assertEqual(emit.call_args.args[0], "sdk_image")
+            self.check.job["sdkInput"] = scoped
+            verify.side_effect = worker.Blocked("license_required")
+            with self.assertRaisesRegex(worker.Blocked, "license_required"):
+                self.check.prepare_sdk(self.packages)
+            install.assert_not_called()
