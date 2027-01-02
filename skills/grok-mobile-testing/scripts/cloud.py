@@ -52,6 +52,10 @@ class Blocked(Exception):
     pass
 
 
+class ImageNeedsInput(Exception):
+    """The reviewed SDK needs a response only the scoped runtime can provide."""
+
+
 def require(ok, code="failed"):
     if not ok:
         raise Blocked(code)
@@ -940,8 +944,12 @@ class Check:
                 received += chunk
                 require(len(received) < 2000000, "license_required")
                 if b"Accept?" in received:
-                    require(not image, "license_required")
-                    match_license(received.decode("utf-8", "strict"), answer["digest"])
+                    match_license(
+                        received.decode("utf-8", "strict"),
+                        SDK_LICENSE if image else answer["digest"],
+                    )
+                    if image:
+                        raise ImageNeedsInput
                     approved_inputs(answer, self.job)
                     proc.stdin.write(answer["answer"].encode("ascii") + b"\n")
                     proc.stdin.close()
@@ -955,11 +963,11 @@ class Check:
                 self.emit("sdk_no_prompt")
                 if not image:
                     approved_inputs(answer, self.job)
-                require(
-                    b"not accepted" not in received.lower()
-                    and b"accept the license" not in received.lower(),
-                    "license_required",
-                )
+                message = received.lower()
+                if b"not accepted" in message or b"accept the license" in message:
+                    if image and b"license" in message:
+                        raise ImageNeedsInput
+                    raise Blocked("license_required")
             require(rc == 0, "sdk_missing")
         finally:
             terminate(proc)
@@ -1619,7 +1627,15 @@ def main():
             run.provision(android_packages(sys.argv[2]), None, image=True)
             (BASE / "instance").write_bytes(os.urandom(32))
             return 0
+        except ImageNeedsInput:
+            # No partial SDK or marker. prepare_sdk will re-check the grant and
+            # manifests, then install in the disposable worker on this same run.
+            (BASE / "instance").unlink(missing_ok=True)
+            shutil.rmtree(BASE / "sdk")
+            run.emit("sdk_image_deferred")
+            return 0
         finally:
+            signal.alarm(0)
             run.close()
     if not HERE.name.startswith("mobile-check-"):
         return 2

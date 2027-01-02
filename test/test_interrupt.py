@@ -1,5 +1,6 @@
 """Offline cancellation checks. Do not start any mobile tools or cloud jobs."""
 
+import hashlib
 import importlib.util
 import signal
 import subprocess
@@ -122,6 +123,64 @@ class AndroidPreparationTests(unittest.TestCase):
             sha="a" * 40, repo="example/repo", digest=worker.SDK_LICENSE,
             answer="y", until=8_000_000_000)
         self.packages = worker.android_packages("27.1.12297006")
+
+    def build_image(self, base, output, rc=0, verify_error=None):
+        # Exercise the image entry point, installer prompt parser and cleanup.
+        (base / "cmdline-tools").mkdir()
+        with (
+            patch.object(worker, "BASE", base),
+            patch.object(worker, "HERE", base),
+            patch.object(worker, "SDK_LICENSE", hashlib.sha256(b"reviewed").hexdigest()),
+            patch.object(worker.sys, "argv", ["cloud.py", "--android-image", "27.1.12297006"]),
+            patch.object(worker.signal, "alarm"),
+            patch.object(worker, "verify_packages"),
+            patch.object(worker, "download", side_effect=lambda url, dest, digest: dest.touch()),
+            patch.object(worker.Check, "run"),
+            patch.object(worker.Check, "emit") as emit,
+            patch.object(worker.Check, "verify_sdk", side_effect=verify_error) as verify,
+            patch.object(worker.subprocess, "Popen") as spawn,
+        ):
+            child = spawn.return_value
+            child.stdout.read1.side_effect = [*output, b""]
+            child.wait.return_value = rc
+            self.assertEqual(worker.main(), 0)
+            self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            child.stdin.write.assert_not_called()
+            return emit.call_args.args[0], verify.call_count
+
+    def test_image_defers_a_reviewed_prompt_to_an_authorized_runtime(self):
+        for output in ([b"License android-sdk-license:\nreviewed\nAcc", b"ept?"],
+                       [b"Package unavailable because its license was not accepted."]):
+            with self.subTest(output=output), TemporaryDirectory() as d:
+                base = Path(d)
+                self.assertEqual(self.build_image(base, output, 1), ("sdk_image_deferred", 0))
+                self.assertFalse((base / "sdk").exists())
+                self.assertFalse((base / "instance").exists())
+        with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
+              patch.object(self.check, "provision") as install):
+            self.check.job["sdkInput"]["until"] = 0
+            with self.assertRaisesRegex(worker.Blocked, "license_required"):
+                self.check.prepare_sdk(self.packages)
+            install.assert_not_called()
+
+    def test_image_marks_only_a_successfully_verified_sdk(self):
+        with TemporaryDirectory() as d:
+            base = Path(d)
+            self.assertEqual(self.build_image(base, [b"installed"]), ("sdk_no_prompt", 1))
+            self.assertTrue((base / "sdk").is_dir())
+            self.assertEqual(len((base / "instance").read_bytes()), 32)
+
+    def test_image_never_defers_changed_terms_or_broken_packages(self):
+        for output, rc, error, reason in [
+            ([b"License android-sdk-license:\nchanged\nAccept?"], 1, None, "license_required"),
+            ([b"installation failed"], 1, None, "sdk_missing"),
+            ([], 0, worker.Blocked("identity_mismatch"), "identity_mismatch"),
+            ([], 0, worker.Blocked("license_required"), "license_required"),
+        ]:
+            with self.subTest(reason=reason), TemporaryDirectory() as d:
+                with self.assertRaisesRegex(worker.Blocked, reason):
+                    self.build_image(Path(d), output, rc, error)
+                self.assertFalse((Path(d) / "instance").exists())
 
     def test_image_missing_and_license_mismatch(self):
         with (TemporaryDirectory() as d, patch.object(worker, "BASE", Path(d)),
