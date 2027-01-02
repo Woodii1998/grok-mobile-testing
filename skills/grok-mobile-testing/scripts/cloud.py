@@ -278,6 +278,43 @@ def input_adapter(folder):
     u.write_text("// Modified for explicit, user-initiated paste.\n" + text)
 
 
+def gradle_hints(message):
+    # Keep paths, dependency coordinates, URLs and repository credentials private.
+    # Gradle's "could not resolve all" also covers local variant selection.
+    patterns = {
+        "variant": rb"no matching variant|cannot choose between|ambiguous variants|no variants? of",
+        "conflict": rb"version conflict|conflict between|cannot find a version|strictly |rejected by",
+        "project": rb"could not resolve project|could not find project",
+        "transform": rb"failed to transform|execution failed for [a-z0-9_.]{1,96}transform",
+        "android_jar": rb"android[.]jar|mockablejar|android-classes",
+        "metadata": rb"could not parse|inconsistent module metadata",
+        "disk": rb"no space left|could not move temporary|could not create parent",
+        "classpath": rb"failed to calculate the value|cannot query the value",
+        "jdk": rb"toolchain|jdkimage|java installation|javac compiler|jlink",
+        "duplicate": rb"multiple files|duplicate entry|multiple artifacts",
+        "sdk": rb"package[.]xml|sdk directory|android sdk|platforms/android-",
+        "resource": rb"android resource linking|aapt2",
+        "instrumentation": rb"instrumented|instrumentation",
+        "native": rb"nativeruntime|sqlite4java",
+        "network": rb"could not (?:get|head) .https?://|could not (?:download|retrieve)"
+                   rb"|unknownhostexception|connection reset|connection refused",
+        "tls": rb"pkix path|sslhandshake|certificate_unknown",
+        "repo_denied": rb"status code 40[13]",
+        "repo_throttled": rb"status code 429|too many requests",
+        "repo_unavailable": rb"status code 5[0-9][0-9]",
+        "maven_central": rb"repo[.]maven[.]apache[.]org|repo1[.]maven[.]org",
+        "google_maven": rb"dl[.]google[.]com|maven[.]google[.]com",
+        "jitpack": rb"jitpack[.]io",
+        "robolectric": rb"robolectric|android-all",
+        "androidx": rb"androidx[./]",
+        "react_native": rb"react-android|expo-modules-core|com[.]facebook[.]react",
+        "kotlin": rb"org[.]jetbrains[.]kotlin|kotlin-stdlib",
+        "runtime": rb"runtimeclasspath",
+        "compile": rb"compileclasspath",
+    }
+    return [name for name, pattern in patterns.items() if re.search(pattern, message)]
+
+
 def junit(paths, failed=None):
     totals = dict(tests=0, errors=0, failures=0, skipped=0)
     for p in paths:
@@ -496,7 +533,6 @@ class Check:
                     "timeout": b"timed out",
                     "missing_lib": b"error while loading shared libraries",
                     "pod_conflict": b"compatible versions for pod",
-                    "network": b"could not resolve",
                     "repository_access": b"authentication failed",
                     "compiler": b"compile failed",
                     "swift_compile": b"swiftcompile",
@@ -519,6 +555,11 @@ class Check:
                     "memory": b"outofmemoryerror",
                     "duplicate": b"duplicate class",
                 }
+                if self.os == "android" and step in ("build", "android_tests", "jvm"):
+                    for name in gradle_hints(message):
+                        self.emit("hint_" + name, "failed", rc)
+                elif b"could not resolve" in message:
+                    self.emit("hint_network", "failed", rc)
                 if step == "check_migration":
                     frames = re.findall(rb'check_migration[.]py", line (\d+)', message)
                     if frames:
@@ -1210,7 +1251,9 @@ class Check:
             self.run("build", *runner, "build", *flags, timeout=self.gradle_timeout("build"))
             if self.suite in ("tests", "full"):
                 require(a["tasks"])
-                self.gradle_tests("jvm", *runner, "versions", *a["tasks"], *flags)
+                self.gradle_tests(
+                    "jvm", *runner, "versions", *a["tasks"], *flags, "--continue", "--console=plain"
+                )
         else:
             self.run(
                 "build",

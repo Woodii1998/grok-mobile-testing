@@ -28,6 +28,16 @@ class CancellationTests(unittest.TestCase):
             }
         )
 
+    def test_gradle_diagnostics_distinguish_variants_from_downloads(self):
+        local = b"could not resolve all files for runtimeclasspath: no matching variant of project"
+        self.assertEqual(worker.gradle_hints(local), ["variant", "runtime"])
+        remote = (b"could not resolve all files for compileclasspath: could not get "
+                  b"'https://repo.maven.apache.org/private?key=do-not-log' status code 429")
+        self.assertEqual(worker.gradle_hints(remote), [
+            "network", "repo_throttled", "maven_central", "compile",
+        ])
+        self.assertFalse(worker.gradle_hints(b"could not resolve all dependencies"))
+
     def test_android_batch_gradle_uses_spare_time_but_keeps_the_absolute_deadline(self):
         check = self.check
         check.job.update(androidManaged=True, preview="batch", deadline=1200)
