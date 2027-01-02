@@ -278,6 +278,30 @@ def input_adapter(folder):
     u.write_text("// Modified for explicit, user-initiated paste.\n" + text)
 
 
+def jvm_init_script(directory):
+    # Ephemeral networks share Central quotas. Scope the public mirror to the
+    # large test dependencies and the main build, never plugins or app packaging.
+    script = directory / "jvm.init.gradle"
+    script.write_text("""gradle.projectsLoaded { current ->
+    if (current.parent != null) return
+    def mirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+    current.rootProject.allprojects { p ->
+        p.repositories.maven {
+            url = mirror
+            content {
+                includeGroup 'org.robolectric'
+                includeModule 'com.facebook.react', 'react-android'
+            }
+        }
+        p.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { task ->
+            task.systemProperty 'robolectric.dependency.repo.url', mirror
+        }
+    }
+}
+""")
+    return str(script)
+
+
 def gradle_hints(message):
     # Keep paths, dependency coordinates, URLs and repository credentials private.
     # Gradle's "could not resolve all" also covers local variant selection.
@@ -303,6 +327,7 @@ def gradle_hints(message):
         "repo_throttled": rb"status code 429|too many requests",
         "repo_unavailable": rb"status code 5[0-9][0-9]",
         "maven_central": rb"repo[.]maven[.]apache[.]org|repo1[.]maven[.]org",
+        "maven_mirror": rb"maven-central[.]storage-download[.]googleapis[.]com",
         "google_maven": rb"dl[.]google[.]com|maven[.]google[.]com",
         "jitpack": rb"jitpack[.]io",
         "robolectric": rb"robolectric|android-all",
@@ -1252,7 +1277,8 @@ class Check:
             if self.suite in ("tests", "full"):
                 require(a["tasks"])
                 self.gradle_tests(
-                    "jvm", *runner, "versions", *a["tasks"], *flags, "--continue", "--console=plain"
+                    "jvm", *runner, "versions", *a["tasks"], *flags, "--continue", "--console=plain",
+                    "--init-script", jvm_init_script(HERE),
                 )
         else:
             self.run(

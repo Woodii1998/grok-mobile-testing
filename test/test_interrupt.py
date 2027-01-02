@@ -28,6 +28,35 @@ class CancellationTests(unittest.TestCase):
             }
         )
 
+    def test_jvm_mirror_is_scoped_to_the_disposable_expo_test_invocation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "checkout"
+            (project / "android").mkdir(parents=True)
+            (project / "scripts").mkdir()
+            (project / "scripts/android.mjs").touch()
+            check = self.check
+            check.root = project
+            check.suite = "tests"
+            check.profile["android"] = dict(dir="android", apk="app-debug.apk",
+                channelScript="scripts/android.mjs", tasks=[":module:testDebugUnitTest"])
+            with (patch.object(worker, "HERE", root),
+                  patch.object(check, "android_setup", return_value="x86_64"),
+                  patch.object(check, "run") as run,
+                  patch.object(check, "gradle_tests", side_effect=worker.Blocked("failed")) as tests,
+                  self.assertRaises(worker.Blocked)):
+                check.android()
+            self.assertNotIn("--init-script", run.call_args.args)
+            args = tests.call_args.args
+            self.assertIn(":module:testDebugUnitTest", args)
+            script = Path(args[args.index("--init-script") + 1])
+            self.assertEqual(script.parent, root)
+            contents = script.read_text()
+            self.assertIn("includeGroup 'org.robolectric'", contents)
+            self.assertIn("includeModule 'com.facebook.react', 'react-android'", contents)
+            self.assertIn("robolectric.dependency.repo.url", contents)
+            self.assertNotIn("repositories.clear", contents)
+
     def test_gradle_diagnostics_distinguish_variants_from_downloads(self):
         local = b"could not resolve all files for runtimeclasspath: no matching variant of project"
         self.assertEqual(worker.gradle_hints(local), ["variant", "runtime"])

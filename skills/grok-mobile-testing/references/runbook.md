@@ -62,6 +62,8 @@ If creation lost its reply, `status`, `resume`, `watch` and explicit removal loo
 | checks | Expo docs:check or native tools/check_docs.py and tools/check_migration.py |
 | regression | Batch only, Expo checks, types, SQLite and Jest or native checks and core |
 
+Expo Android JVM tests use a temporary Gradle init script to prefer [Google's Maven Central mirror](https://docs.cloud.google.com/docs/buildpacks/java) for the Robolectric group, [Robolectric runtime downloads](https://robolectric.org/configuring/) and React Android. This avoids shared network rate limits on large test artifacts. The script is passed only to the test invocation. It does not edit the project or change APK assembly. Independent tasks continue after a failure to collect reports. A failed Gradle command always fails validation, even when partial JUnit results pass. Diagnostics use fixed categories and do not print repository URLs or credentials.
+
 Check whether tests depend on large files tracked by Git LFS. The isolated checkout retains LFS pointers. Native checks and regression runs may reuse complete provider files after size and digest verification. No additional LFS fetch is performed. Do not certify coverage that requires them.
 
 The Expo runner expects Bun 1.3.7, a frozen lockfile, a dev client with the configured link scheme and committed native projects. It runs the platform resolution test when present. Native projects use Xcode Debug and Gradle Debug directly. Android needs accessible KVM, preaccepted SDK terms, SDK tools, JDK 17, a writable SDK and an x86_64 API 35 image. Missing tools may require a different prepared image. By default no license input is supplied. A simulator bundle or debug APK does not verify production signing or physical sensors.
