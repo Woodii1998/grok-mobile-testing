@@ -638,7 +638,7 @@ export async function status(s, dir, state, watching = false) {
     version: state.version,
     usedBefore: state.usedBefore,
     ...(state.baseHash ? { androidBase: state.baseHash } : {}),
-    ...(b.failure?.type === 'TERMINAL_FAILURE' ? { infrastructureFailure: true } : {}),
+    logsComplete: false,
     phase: b.status,
     build: b.id,
     sha: state.job.sha,
@@ -648,19 +648,44 @@ export async function status(s, dir, state, watching = false) {
       : {}),
     events: [],
   }
+  // A later read can lose earlier pages. Persist only a per-Build marker,
+  // including when a subsequent log request fails or watch reconnects.
+  const seen = path.join(dir, 'worker-' + b.id)
+  let imageError = false
   let uploadEnvelope
   let cursor = ''
   for (let i = 0; b.status !== 'SKIPPED' && i < 12; i++) {
     const page = await s.api(
       base + '/' + b.id + '/logs' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
     )
-    const { events, envelope, uploadTicket } = parsePage(page.text || '', id)
+    if (typeof page.text !== 'string') break
+    if (state.baseHash && page.text.includes('GMT1 ' + id + ' ') && !fs.existsSync(seen))
+      fs.writeFileSync(seen, '', { flag: 'a', mode: 0o600 })
+    // Restrict log-based detection to pulling or exporting the base image.
+    // A failed Dockerfile RUN can be a rejected SDK license or a digest mismatch.
+    if (state.baseHash &&
+        /^ERROR: (?:failed to build: )?failed to solve: failed to (?:resolve source metadata for|pull|export) /m.test(page.text))
+      imageError = true
+    const { events, envelope, uploadTicket } = parsePage(page.text, id)
     if (uploadTicket) uploadEnvelope = uploadTicket
     result.events.push(...events)
     if (envelope && !closed && fs.existsSync(path.join(dir, 'keys')))
       save(dir, 'ticket', { envelope })
-    if (page.complete || !page.text || !page.nextCursor || cursor === page.nextCursor) break
+    if (page.complete === true) {
+      result.logsComplete = true
+      break
+    }
+    if (!page.text || !page.nextCursor || cursor === page.nextCursor) break
     cursor = page.nextCursor
+  }
+  if (state.baseHash) {
+    result.workerEventSeen = fs.existsSync(seen)
+    // TERMINAL_FAILURE also covers invalid configuration and repository access.
+    // Never classify an unknown failure code as an image failure.
+    const failure = b.failure
+    if (b.status === 'FAILED' && failure?.type === 'TERMINAL_FAILURE' &&
+        (failure.code === 'dockerfile_contents_not_enabled' || (failure.code == null && imageError)))
+      result.infrastructureFailure = true
   }
   if (state.job.workspace) {
     result.workspace = state.job.workspace
