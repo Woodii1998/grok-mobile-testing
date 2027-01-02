@@ -12,6 +12,12 @@ The SDK requests a 180-day credential at login and reuses it locally across proj
 
 See the [runbook](skills/grok-mobile-testing/references/runbook.md) for prerequisites, commands, testing, browser pairing, safety limits and cleanup. Check remote main, a same-repository pull request (`--pr`) or a published branch (`--branch`). To test local work without pushing it, add `--workspace /path/to/repo`. Choose a local commit with `--commit HEAD` or use current tracked files plus any selected new files. Review the plan and bind the run to its fingerprint. Nonempty changes travel through an authenticated temporary tunnel, including in batch mode. This project is independent of the platform vendors.
 
+## Preparing Android devices
+
+After reviewing the exact installer terms, an owner can opt in to automatic preparation for a specific account and repository on this workstation. Follow the [Android instructions](skills/grok-mobile-testing/references/runbook.md#optional-android-provisioning) to opt in, supply a single response or revoke. API authentication and Android tool availability are separate checks.
+
+A reviewed repository Dockerfile lets each disposable environment start from the same toolchain recipe. Its cache contains no application checkout or stored user response. Older commits can provision tools in the temporary worker. Compare the image marker in the Build evidence to confirm actual layer reuse.
+
 ## Local checks for contributors
 
 ```sh

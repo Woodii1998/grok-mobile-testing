@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { generateKeyPairSync, publicEncrypt, randomUUID } from 'node:crypto'
+import { imageConfig } from '../skills/grok-mobile-testing/scripts/android.mjs'
 import { sha256 } from '../skills/grok-mobile-testing/scripts/policy.mjs'
 import { status, submitEnvironment } from '../skills/grok-mobile-testing/scripts/mobile.mjs'
 
@@ -276,6 +277,18 @@ test('a recovered Expo Android preview requires the same commit, Metro and JVM e
   }
   const preview = async () => (await status(f.s, f.dir, f.state())).previewAvailable
   assert.equal(await preview(), true)
+  const managed = f.state()
+  managed.job.androidManaged = true
+  const managedPreview = async () => (await status(f.s, f.dir, managed)).previewAvailable
+  assert.equal(await managedPreview(), false)
+  Object.assign(events, { stable_manifest: {}, verified_sdk: {}, sdk_fresh: {} })
+  assert.equal(await managedPreview(), true)
+  events.sdk_image = { digest }
+  assert.equal(await managedPreview(), false)
+  delete events.sdk_fresh
+  assert.equal(await managedPreview(), false)
+  managed.job.androidImage = true
+  assert.equal(await managedPreview(), true)
   build.repoCommits = []
   assert.equal(await preview(), false)
   build.repoCommits = refs
@@ -328,4 +341,105 @@ test('native core preserves skip counts and distinguishes legacy, partial and co
     if (skipped) assert.equal(stored.events[3].step, 'skip_input_unset')
     assert.ok(!JSON.stringify(stored).includes('private'))
   }
+})
+
+test('the exact Dockerfile and context are checked on recovery', async (t) => {
+  const f = fixture(t)
+  Object.assign(f.record.job, { os: 'android', androidImage: true })
+  f.record.baseHash = 'a'.repeat(64)
+  const config = { virtualization: 'nested', install: 'fixture', build: imageConfig }
+  f.env.environmentJson = config
+  await assert.rejects(f.submit, /create_unconfirmed_use_resume/)
+  const saved = f.state()
+  for (const change of [
+    { image: 'replacement' },
+    { snapshot: 'override' },
+    { build: { ...imageConfig, context: '.' } },
+    { build: { ...imageConfig, dockerfile: 'other' } },
+    { build: { ...imageConfig, dockerfileContents: 'FROM scratch' } },
+    { baseInstall: 'unreviewed' },
+    { build: null },
+  ]) {
+    f.env.environmentJson = { ...config, ...change }
+    await assert.rejects(status(f.s, f.dir, saved), /environment_changed/)
+  }
+  f.env.environmentJson = config
+  assert.equal((await status(f.s, f.dir, saved)).phase, 'needs_trigger')
+})
+
+async function imageFailureFixture(t) {
+  const f = fixture(t)
+  const sha = 'b'.repeat(40)
+  Object.assign(f.record.job, { sha, os: 'android', suite: 'tests', androidImage: true })
+  f.record.baseHash = 'a'.repeat(64)
+  f.env.environmentJson = { virtualization: 'nested', install: 'fixture', build: imageConfig }
+  await assert.rejects(f.submit, /create_unconfirmed_use_resume/)
+  const build = {
+    id: 'bld-12345678', environmentId: f.env.id, trigger: 'CONFIG_CHANGE',
+    status: 'FAILED', failure: { type: 'TERMINAL_FAILURE' },
+    repoCommits: [{ repoUrl: f.entry.repos[0], commitSha: sha }],
+  }
+  const event = 'GMT1 ' + f.record.job.id + ' ' + JSON.stringify({
+    step: 'source', sha, code: 'ok', rc: 0, seconds: 1,
+  })
+  const query = async (...pages) => {
+    f.s.api = async (route, body) => {
+      assert.equal(body, undefined)
+      if (route === '/' + f.env.id) return f.env
+      if (!route.includes('/logs')) return { items: [build] }
+      const page = pages.shift()
+      assert.ok(page, 'unexpected log request')
+      if (page instanceof Error) throw page
+      return page
+    }
+    return status(f.s, f.dir, f.state())
+  }
+  return { build, event, query }
+}
+
+const pullError = 'ERROR: failed to solve: failed to resolve source metadata for example'
+test('image fallback requires a confirmed end of log, including multi-page reads', async (t) => {
+  const { query, event } = await imageFailureFixture(t)
+  const more = { text: pullError, complete: false, nextCursor: 'one' }
+  for (const pages of [
+    [{ text: '', complete: false, nextCursor: 'wait' }],
+    [{ text: pullError, complete: 'true' }],
+    [{ complete: true }],
+    [more, more],
+    [...Array.from({ length: 12 }, (_, i) => ({ ...more, nextCursor: String(i) })),
+     { text: event, complete: true }],
+  ]) {
+    assert.equal((await query(...pages)).logsComplete, false)
+  }
+  const done = await query(more, { text: 'done', complete: true, nextCursor: 'end' })
+  assert.equal(done.logsComplete, true)
+  assert.equal(done.workerEventSeen, false)
+  assert.equal(done.infrastructureFailure, true)
+})
+
+test('previous worker output survives a lost page and an empty result after reconnect', async (t) => {
+  const { query, build, event } = await imageFailureFixture(t)
+  build.status = 'IN_PROGRESS'
+  await assert.rejects(query({ text: event, complete: false, nextCursor: 'two' }, new Error('offline')))
+  build.status = 'FAILED'
+  const result = await query({ text: pullError, complete: true })
+  assert.deepEqual(result.events, [])
+  assert.equal(result.workerEventSeen, true)
+  assert.equal(result.logsComplete, true)
+})
+
+test('generic terminal, install, permission and unknown failures never authorize a cold retry', async (t) => {
+  const { query, build } = await imageFailureFixture(t)
+  for (const [failure, text] of [
+    [{ type: 'TERMINAL_FAILURE' }, 'error'],
+    [{ type: 'TERMINAL_FAILURE' }, 'ERROR: failed to solve: process "sdkmanager" did not complete'],
+    [{ type: 'INSTALL_FAILED' }, pullError],
+    [{ type: 'TERMINAL_FAILURE', code: 'snapshot_installation_missing' }, pullError],
+    [{ type: 'TERMINAL_FAILURE', code: 'new_code' }, pullError],
+  ]) {
+    build.failure = failure
+    assert.equal((await query({ text, complete: true })).infrastructureFailure, undefined)
+  }
+  build.failure = { type: 'TERMINAL_FAILURE', code: 'dockerfile_contents_not_enabled' }
+  assert.equal((await query({ text: '', complete: true })).infrastructureFailure, true)
 })

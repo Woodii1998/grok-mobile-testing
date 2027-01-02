@@ -25,6 +25,7 @@ export function options(args, submit) {
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
     if (submit && key === '--approved' && !result.approved) result.approved = true
+    else if (submit && key === '--android-cold' && !result.cold) result.cold = true
     else if (submit && key === '--sdk-input' && !result.input) {
       result.input = args[++i]
       check(result.input?.startsWith('/'), 'untrusted_input_path')

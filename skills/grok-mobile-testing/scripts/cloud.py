@@ -52,6 +52,10 @@ class Blocked(Exception):
     pass
 
 
+class ImageNeedsInput(Exception):
+    """The reviewed SDK needs a response only the scoped runtime can provide."""
+
+
 def require(ok, code="failed"):
     if not ok:
         raise Blocked(code)
@@ -175,11 +179,30 @@ def verify_packages(packages):
     require(found == set(packages), "license_required")
 
 
+IMAGE = "system-images;android-35;google_apis;x86_64"
+BASE = Path("/opt/gmt")
+
+
+def android_packages(ndk):
+    require(re.fullmatch(r"\d{2}\.\d\.\d{7,8}", ndk), "identity_mismatch")
+    return [
+        "platform-tools",
+        "emulator",
+        "platforms;android-36",
+        "build-tools;35.0.0",
+        "build-tools;36.0.0",
+        "cmake;3.22.1",
+        "ndk;" + ndk,
+        IMAGE,
+    ]
+
+
 def android_root(env):
     locations = [
         env.get("ANDROID_SDK_ROOT"),
         env.get("ANDROID_HOME"),
         Path.home() / "Android/Sdk",
+        Path.home() / "android-sdk",
         "/opt/android-sdk",
         "/usr/local/lib/android/sdk",
     ]
@@ -253,6 +276,68 @@ def input_adapter(folder):
             before + f'\n    proxy.{method}EventListener("paste", explicitPaste);',
         )
     u.write_text("// Modified for explicit, user-initiated paste.\n" + text)
+
+
+def jvm_init_script(directory):
+    # Ephemeral networks share Central quotas. Scope the public mirror to the
+    # large test dependencies and the main build, never plugins or app packaging.
+    script = directory / "jvm.init.gradle"
+    script.write_text("""gradle.projectsLoaded { current ->
+    if (current.parent != null) return
+    def mirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+    current.rootProject.allprojects { p ->
+        p.repositories.maven {
+            url = mirror
+            content {
+                includeGroup 'org.robolectric'
+                includeModule 'com.facebook.react', 'react-android'
+            }
+        }
+        p.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { task ->
+            task.systemProperty 'robolectric.dependency.repo.url', mirror
+        }
+    }
+}
+""")
+    return str(script)
+
+
+def gradle_hints(message):
+    # Keep paths, dependency coordinates, URLs and repository credentials private.
+    # Gradle's "could not resolve all" also covers local variant selection.
+    patterns = {
+        "variant": rb"no matching variant|cannot choose between|ambiguous variants|no variants? of",
+        "conflict": rb"version conflict|conflict between|cannot find a version|strictly |rejected by",
+        "project": rb"could not resolve project|could not find project",
+        "transform": rb"failed to transform|execution failed for [a-z0-9_.]{1,96}transform",
+        "android_jar": rb"android[.]jar|mockablejar|android-classes",
+        "metadata": rb"could not parse|inconsistent module metadata",
+        "disk": rb"no space left|could not move temporary|could not create parent",
+        "classpath": rb"failed to calculate the value|cannot query the value",
+        "jdk": rb"toolchain|jdkimage|java installation|javac compiler|jlink",
+        "duplicate": rb"multiple files|duplicate entry|multiple artifacts",
+        "sdk": rb"package[.]xml|sdk directory|android sdk|platforms/android-",
+        "resource": rb"android resource linking|aapt2",
+        "instrumentation": rb"instrumented|instrumentation",
+        "native": rb"nativeruntime|sqlite4java",
+        "network": rb"could not (?:get|head) .https?://|could not (?:download|retrieve)"
+                   rb"|unknownhostexception|connection reset|connection refused",
+        "tls": rb"pkix path|sslhandshake|certificate_unknown",
+        "repo_denied": rb"status code 40[13]",
+        "repo_throttled": rb"status code 429|too many requests",
+        "repo_unavailable": rb"status code 5[0-9][0-9]",
+        "maven_central": rb"repo[.]maven[.]apache[.]org|repo1[.]maven[.]org",
+        "maven_mirror": rb"maven-central[.]storage-download[.]googleapis[.]com",
+        "google_maven": rb"dl[.]google[.]com|maven[.]google[.]com",
+        "jitpack": rb"jitpack[.]io",
+        "robolectric": rb"robolectric|android-all",
+        "androidx": rb"androidx[./]",
+        "react_native": rb"react-android|expo-modules-core|com[.]facebook[.]react",
+        "kotlin": rb"org[.]jetbrains[.]kotlin|kotlin-stdlib",
+        "runtime": rb"runtimeclasspath",
+        "compile": rb"compileclasspath",
+    }
+    return [name for name, pattern in patterns.items() if re.search(pattern, message)]
 
 
 def junit(paths, failed=None):
@@ -473,7 +558,6 @@ class Check:
                     "timeout": b"timed out",
                     "missing_lib": b"error while loading shared libraries",
                     "pod_conflict": b"compatible versions for pod",
-                    "network": b"could not resolve",
                     "repository_access": b"authentication failed",
                     "compiler": b"compile failed",
                     "swift_compile": b"swiftcompile",
@@ -496,6 +580,11 @@ class Check:
                     "memory": b"outofmemoryerror",
                     "duplicate": b"duplicate class",
                 }
+                if self.os == "android" and step in ("build", "android_tests", "jvm"):
+                    for name in gradle_hints(message):
+                        self.emit("hint_" + name, "failed", rc)
+                elif b"could not resolve" in message:
+                    self.emit("hint_network", "failed", rc)
                 if step == "check_migration":
                     frames = re.findall(rb'check_migration[.]py", line (\d+)', message)
                     if frames:
@@ -847,8 +936,11 @@ class Check:
                 else:
                     self.emit("platform_test_absent")
 
-    def provision(self, packages, answer):
-        approved_inputs(answer, self.job)
+    def provision(self, packages, answer, *, image=False):
+        if image:
+            require(HERE == BASE and answer is None, "identity_mismatch")
+        else:
+            approved_inputs(answer, self.job)
         verify_packages(packages + ["cmdline-tools;latest"])
         self.emit("stable_manifest")
         sdk = HERE / "sdk"
@@ -901,7 +993,7 @@ class Check:
             args,
             cwd=HERE,
             env=self.env,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL if image else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -918,7 +1010,12 @@ class Check:
                 received += chunk
                 require(len(received) < 2000000, "license_required")
                 if b"Accept?" in received:
-                    match_license(received.decode("utf-8", "strict"), answer["digest"])
+                    match_license(
+                        received.decode("utf-8", "strict"),
+                        SDK_LICENSE if image else answer["digest"],
+                    )
+                    if image:
+                        raise ImageNeedsInput
                     approved_inputs(answer, self.job)
                     proc.stdin.write(answer["answer"].encode("ascii") + b"\n")
                     proc.stdin.close()
@@ -930,18 +1027,22 @@ class Check:
             )
             if not delivered:
                 self.emit("sdk_no_prompt")
-                approved_inputs(answer, self.job)
-                require(
-                    b"not accepted" not in received.lower()
-                    and b"accept the license" not in received.lower(),
-                    "license_required",
-                )
+                if not image:
+                    approved_inputs(answer, self.job)
+                message = received.lower()
+                if b"not accepted" in message or b"accept the license" in message:
+                    if image and b"license" in message:
+                        raise ImageNeedsInput
+                    raise Blocked("license_required")
             require(rc == 0, "sdk_missing")
         finally:
             terminate(proc)
-        # Some stable command tools finish without interactive questions.
-        # Require both the owner's scoped response and the installed metadata.
-        approved_inputs(answer, self.job)
+        if not image:
+            approved_inputs(answer, self.job)
+        self.verify_sdk(sdk, packages)
+        return sdk
+
+    def verify_sdk(self, sdk, packages):
         self.emit("verify_installed_metadata")
         for name in packages:
             meta = sdk / name.replace(";", "/") / "package.xml"
@@ -970,30 +1071,42 @@ class Check:
                             "different_license", "license_required", 1, digest=actual
                         )
                         raise Blocked("license_required")
+        for tool in ("cmdline-tools/latest/bin/sdkmanager", "cmdline-tools/latest/bin/avdmanager",
+                     "platform-tools/adb", "emulator/emulator"):
+            require(os.access(sdk / tool, os.X_OK), "sdk_missing")
         self.emit("verified_sdk")
+
+    def prepare_sdk(self, packages):
+        answer = self.job.pop("sdkInput", None)
+        self.managed_sdk = answer is not None
+        if answer is None:
+            require(not self.job.get("androidImage"), "license_required")
+            return android_root(self.env)
+        approved_inputs(answer, self.job)
+        if self.job.get("androidImage"):
+            marker = BASE / "instance"
+            if marker.is_file():
+                require(not marker.is_symlink() and marker.stat().st_size == 32, "identity_mismatch")
+                verify_packages(packages + ["cmdline-tools;latest"])
+                self.emit("stable_manifest")
+                try:
+                    self.verify_sdk(BASE / "sdk", packages)
+                except Blocked as exc:
+                    if str(exc) != "sdk_missing":
+                        raise
+                else:
+                    self.emit("sdk_image", digest=digest(marker))
+                    return BASE / "sdk"
+            self.emit("sdk_image_unavailable")
+        sdk = self.provision(packages, answer)
+        self.emit("sdk_fresh")
         return sdk
 
     def android_setup(self):
-        require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
-        self.emit("kvm")
         ndk = self.profile["android"]["ndk"]
-        image = "system-images;android-35;google_apis;x86_64"
-        packages = [
-            "platform-tools",
-            "emulator",
-            "platforms;android-36",
-            "build-tools;35.0.0",
-            "build-tools;36.0.0",
-            "cmake;3.22.1",
-            "ndk;" + ndk,
-            image,
-        ]
-        answer = self.job.get("sdkInput")
-        sdk = (
-            self.provision(packages, answer)
-            if answer is not None
-            else android_root(self.env)
-        )
+        packages = android_packages(ndk)
+        image = IMAGE
+        sdk = self.sdk
         self.env.update(
             ANDROID_HOME=str(sdk),
             ANDROID_SDK_ROOT=str(sdk),
@@ -1035,7 +1148,9 @@ class Check:
             if not (sdk / p.replace(";", "/") / "package.xml").is_file()
         ]
         if missing:
-            require(answer is None, "sdk_missing")
+            # Do not silently repair a verified installation which changed while
+            # project dependencies or core tests ran.
+            require(not self.managed_sdk, "sdk_missing")
             require((cli / "sdkmanager").is_file(), "sdk_missing")
             # EOF on stdin. Never supply an affirmative answer to any agreement.
             self.run(
@@ -1096,10 +1211,23 @@ class Check:
         self.emit("device", device=self.device, abi=abi)
         return abi
 
+    def gradle_timeout(self, step):
+        # Cold Gradle homes and nested emulation can exhaust the old phase
+        # limits on shared hosts. run() still clamps each wait to the same
+        # absolute job deadline. Never grant extra time to an interactive job.
+        if (
+            self.os == "android"
+            and self.job.get("androidManaged")
+            and self.job.get("preview") == "batch"
+            and step in ("build", "android_tests")
+        ):
+            return 40 * 60
+        return 1500 if step == "build" else 900
+
     def gradle_tests(self, step, *args, cwd=None):
         result = None
         try:
-            self.run(step, *args, cwd=cwd)
+            self.run(step, *args, cwd=cwd, timeout=self.gradle_timeout(step))
         finally:
             failed = set()
             try:
@@ -1145,10 +1273,13 @@ class Check:
         ]
         if a["channelScript"]:
             runner = ["node", str(inside(self.root, a["channelScript"])), "google-play"]
-            self.run("build", *runner, "build", *flags, timeout=1500)
+            self.run("build", *runner, "build", *flags, timeout=self.gradle_timeout("build"))
             if self.suite in ("tests", "full"):
                 require(a["tasks"])
-                self.gradle_tests("jvm", *runner, "versions", *a["tasks"], *flags)
+                self.gradle_tests(
+                    "jvm", *runner, "versions", *a["tasks"], *flags, "--continue", "--console=plain",
+                    "--init-script", jvm_init_script(HERE),
+                )
         else:
             self.run(
                 "build",
@@ -1156,7 +1287,7 @@ class Check:
                 ":app:assembleDebug",
                 *flags[:1],
                 cwd=folder,
-                timeout=1500,
+                timeout=self.gradle_timeout("build"),
             )
             if self.suite in ("tests", "full"):
                 self.gradle_tests(
@@ -1526,6 +1657,11 @@ class Check:
         )
         require(time.time() < self.job["admitUntil"], "expired")
         self.source()
+        # Validate the toolchain before executing any application scripts.
+        if self.os == "android" and self.suite in ("smoke", "tests", "full"):
+            require(os.access("/dev/kvm", os.R_OK | os.W_OK), "kvm_missing")
+            self.emit("kvm")
+            self.sdk = self.prepare_sdk(android_packages(self.profile["android"]["ndk"]))
         self.emit("prepare")
         self.prepare()
         if self.suite in ("smoke", "tests", "full"):
@@ -1551,6 +1687,25 @@ class Check:
 
 
 def main():
+    if HERE == BASE and len(sys.argv) == 3 and sys.argv[1] == "--android-image":
+        # Immutable image preparation. No repo, credential, device, or interactive input.
+        signal.alarm(900)
+        run = Check(dict(id="image", profile=dict(kind="native"), os="android",
+                         suite="image", deadline=time.time() + 900))
+        try:
+            run.provision(android_packages(sys.argv[2]), None, image=True)
+            (BASE / "instance").write_bytes(os.urandom(32))
+            return 0
+        except ImageNeedsInput:
+            # No partial SDK or marker. prepare_sdk will re-check the grant and
+            # manifests, then install in the disposable worker on this same run.
+            (BASE / "instance").unlink(missing_ok=True)
+            shutil.rmtree(BASE / "sdk")
+            run.emit("sdk_image_deferred")
+            return 0
+        finally:
+            signal.alarm(0)
+            run.close()
     if not HERE.name.startswith("mobile-check-"):
         return 2
     if len(sys.argv) == 3 and sys.argv[1] == "--native-core":

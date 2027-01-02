@@ -20,6 +20,9 @@ import {
 import {
   kit, root, secure, credentialFile, dependencies, local, load, setup, save, read,
 } from './runtime.mjs'
+import {
+  androidBase, batchPollMs, deviceSuite, imageAdmission, imageConfig, license, permission, recurringInput,
+} from './android.mjs'
 import { snapshot } from './workspace.mjs'
 import { ticket, serve, upload } from './preview.mjs'
 import { options, resolveSource, draftRequest, selectBuild, terminal } from './targets.mjs'
@@ -284,7 +287,7 @@ export function sdkInput(value, job) {
       ['tests', 'full', 'smoke'].includes(job.suite) &&
       repo === job.profile.repo &&
       commit === job.sha &&
-      digest === '04014192ecec9cc6ad88bf0495cce9be4b8f715471cd514c2ee1e3f827b4583e' &&
+      digest === license &&
       Number.isSafeInteger(until) &&
       until > Date.now() / 1000 &&
       until <= job.deadline &&
@@ -328,7 +331,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
   await verifyEnvironmentRead(s.api, p.repo, info.envs[0].id)
   const localSource = opts.workspace && snapshot(p.repo, ref, opts)
   const { dir, job } = newJob(p, ref, os, suite, mode, localSource?.workspace)
-  let install
+  let install, base
   try {
     if (localSource?.bytes.length)
       fs.writeFileSync(path.join(dir, 'workspace.patch'), localSource.bytes, {
@@ -336,6 +339,20 @@ async function launch(p, ref, os, suite, mode, version, opts) {
         mode: 0o600,
       })
     if (input) job.sdkInput = takeInput(input, job)
+    else if (deviceSuite(job)) {
+      const scoped = recurringInput(job, s.owner)
+      if (scoped) {
+        job.sdkInput = sdkInput(scoped, job)
+        job.androidManaged = true
+        if (!opts.cold) {
+          base = androidBase(p.repo, ref, p.android.ndk)
+          if (base) {
+            job.androidImage = true
+            job.admitUntil = imageAdmission(job)
+          }
+        }
+      }
+    }
     install = bootstrap(job, version)
     delete job.sdkInput
   } catch (e) {
@@ -344,6 +361,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
   }
   const config =
     os === 'ios' ? { platform: 'macos', install } : { virtualization: 'nested', install }
+  if (base) config.build = base.build
   const name = 'mobile-check-' + job.id
   const record = {
     job,
@@ -351,6 +369,7 @@ async function launch(p, ref, os, suite, mode, version, opts) {
     name,
     owner: s.owner,
     installHash: sha256(install),
+    ...(base ? { baseHash: base.digest } : {}),
     usedBefore: s.used,
     target,
   }
@@ -408,7 +427,11 @@ async function owned(s, dir, state, id = state.env) {
   check(
     c &&
       !e.repoFile &&
-      !c.baseInstall &&
+      !c.baseInstall && !c.image && !c.snapshot &&
+      (state.baseHash
+        ? state.job.androidImage && Object.keys(c.build ?? {}).sort().join() === 'context,dockerfile' &&
+          c.build.dockerfile === imageConfig.dockerfile && c.build.context === imageConfig.context
+        : !c.build) &&
       typeof c.install === 'string' &&
       sha256(c.install) === state.installHash &&
       (state.job.os === 'ios' ? c.platform === 'macos' : c.virtualization === 'nested'),
@@ -511,6 +534,11 @@ function hasEvidence(job, events) {
     if (!optional && (!needs('native_core') || !tested('native_core_summary'))) return false
   }
   if (!['smoke', 'tests', 'full'].includes(suite)) return true
+  if (job.androidManaged || job.androidImage) {
+    if (!needs('stable_manifest', 'verified_sdk')) return false
+    const image = !!steps.get('sdk_image')?.digest
+    if (image === needs('sdk_fresh') || (image && !job.androidImage)) return false
+  }
   const digest = steps.get('package')?.digest
   if (
     !digest ||
@@ -609,6 +637,8 @@ export async function status(s, dir, state, watching = false) {
     run: id,
     version: state.version,
     usedBefore: state.usedBefore,
+    ...(state.baseHash ? { androidBase: state.baseHash } : {}),
+    logsComplete: false,
     phase: b.status,
     build: b.id,
     sha: state.job.sha,
@@ -618,19 +648,44 @@ export async function status(s, dir, state, watching = false) {
       : {}),
     events: [],
   }
+  // A later read can lose earlier pages. Persist only a per-Build marker,
+  // including when a subsequent log request fails or watch reconnects.
+  const seen = path.join(dir, 'worker-' + b.id)
+  let imageError = false
   let uploadEnvelope
   let cursor = ''
   for (let i = 0; b.status !== 'SKIPPED' && i < 12; i++) {
     const page = await s.api(
       base + '/' + b.id + '/logs' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
     )
-    const { events, envelope, uploadTicket } = parsePage(page.text || '', id)
+    if (typeof page.text !== 'string') break
+    if (state.baseHash && page.text.includes('GMT1 ' + id + ' ') && !fs.existsSync(seen))
+      fs.writeFileSync(seen, '', { flag: 'a', mode: 0o600 })
+    // Restrict log-based detection to pulling or exporting the base image.
+    // A failed Dockerfile RUN can be a rejected SDK license or a digest mismatch.
+    if (state.baseHash &&
+        /^ERROR: (?:failed to build: )?failed to solve: failed to (?:resolve source metadata for|pull|export) /m.test(page.text))
+      imageError = true
+    const { events, envelope, uploadTicket } = parsePage(page.text, id)
     if (uploadTicket) uploadEnvelope = uploadTicket
     result.events.push(...events)
     if (envelope && !closed && fs.existsSync(path.join(dir, 'keys')))
       save(dir, 'ticket', { envelope })
-    if (page.complete || !page.text || !page.nextCursor || cursor === page.nextCursor) break
+    if (page.complete === true) {
+      result.logsComplete = true
+      break
+    }
+    if (!page.text || !page.nextCursor || cursor === page.nextCursor) break
     cursor = page.nextCursor
+  }
+  if (state.baseHash) {
+    result.workerEventSeen = fs.existsSync(seen)
+    // TERMINAL_FAILURE also covers invalid configuration and repository access.
+    // Never classify an unknown failure code as an image failure.
+    const failure = b.failure
+    if (b.status === 'FAILED' && failure?.type === 'TERMINAL_FAILURE' &&
+        (failure.code === 'dockerfile_contents_not_enabled' || (failure.code == null && imageError)))
+      result.infrastructureFailure = true
   }
   if (state.job.workspace) {
     result.workspace = state.job.workspace
@@ -717,6 +772,14 @@ async function main([op, ...args]) {
   }
   if (op === 'setup') return output(setup())
   if (op === 'login') return output(await login())
+  if (op === 'android-sdk') {
+    const [file, repo, action, digest] = args
+    const p = profile(read(path.resolve(file)), repo)
+    check((action === 'allow' && args.length === 4 && digest === license) ||
+      (action === 'revoke' && args.length === 3), 'invalid_sdk_scope')
+    const owner = action === 'allow' ? (await session()).owner : undefined
+    return output({ repo: p.repo, androidAuto: permission(p.repo, owner, action, digest) })
+  }
   if (['doctor', 'plan', 'start', 'test', 'update'].includes(op)) {
     const [file, repo, ref, os, suite, mode, version] = args
     const p = profile(read(path.resolve(file)), repo)
@@ -733,11 +796,21 @@ async function main([op, ...args]) {
         payAsYouGoOff: u.payAsYouGo?.mode === 'disabled',
         usedPercent: u.usedPercent,
         sdk: false,
+        grokSdkAuthenticated: false,
         environmentRead: false,
       }
       try {
         const s = await session()
         report.sdk = true
+        report.grokSdkAuthenticated = true
+        try {
+          report.androidAuto = permission(p.repo, s.owner)
+        } catch {
+          // A malformed Android-only store must not disable unrelated iOS jobs.
+          report.androidAuto = false
+          report.androidGrantError = 'invalid_android_grant'
+        }
+        report.androidSdk = 'checked_in_build'
         report.keyFormat = s.keyFormat
         report.sdkExpiresAtMs = s.sdkExpiresAtMs
         check(envs.length > 0, 'no_existing_authorization')
@@ -753,6 +826,7 @@ async function main([op, ...args]) {
     check(sha.test(ref) && sha.test(version), 'full_sha_required')
     validatePlan(p, ref, os, suite, mode)
     const opts = options(args.slice(7), op !== 'plan')
+    check(!opts.cold || (deviceSuite({ os, suite }) && !opts.input), 'invalid_android_base')
     if (op === 'plan') {
       const target = opts.target && pinned(p, opts.target, ref)
       return output({
@@ -824,7 +898,7 @@ async function main([op, ...args]) {
       terminal(r.phase)
     )
       return
-    await wait(15000)
+    await wait(batchPollMs(state.job, r.phase))
   } while (Date.now() / 1000 < state.job.deadline)
   cleanup(dir)
   check(false, 'expired')
